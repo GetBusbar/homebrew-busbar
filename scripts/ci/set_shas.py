@@ -9,8 +9,8 @@ import tempfile
 
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 VERSION_LINE = re.compile(r'^(\s*version ")[^"]+("[ \t]*)$', re.MULTILINE)
-SHA_LINE = re.compile(r'^(\s*sha256 ")[0-9a-f]{64}("[ \t]*)$', re.MULTILINE)
-ANY_SHA_LINE = re.compile(r'^\s*sha256\b', re.MULTILINE)
+# A bare match identifies a sha256 declaration with invalid syntax.
+SHA_LINE = re.compile(r'^(\s*sha256\b)(?: "([0-9a-f]{64})("[ \t]*)$)?', re.MULTILINE)
 
 
 def version_tuple(value):
@@ -34,22 +34,25 @@ def is_newer(source, version):
 def update(path, shas, version=None):
     if not shas or any(not re.fullmatch(r"[0-9a-f]{64}", sha) for sha in shas):
         raise ValueError("checksums must be 64 lowercase hexadecimal digits")
-    if len(set(shas)) != len(shas):
+    unique_shas = set(shas)
+    if len(unique_shas) != len(shas):
         raise ValueError("duplicate checksums: each platform archive has its own sha256")
     source = path.read_text()
-    current = [m[0].split('"')[1] for m in SHA_LINE.finditer(source)]
-    if len(current) != len(ANY_SHA_LINE.findall(source)):
+    current = [match[2] for match in SHA_LINE.finditer(source)]
+    if None in current:
         raise ValueError("formula has a malformed sha256 line (expected 64 lowercase hex digits)")
     if len(current) != len(shas):
         raise ValueError("checksum count does not match formula")
     if version is not None:
         if not is_newer(source, version):
             raise ValueError("release version must be newer than the formula")
-        if set(shas) & set(current):
+        if not unique_shas.isdisjoint(current):
             raise ValueError("a new release cannot reuse the previous release's checksums")
         source = VERSION_LINE.sub(lambda m: f"{m[1]}{version}{m[2]}", source)
+    elif all(old == new for old, new in zip(current, shas)):
+        return
     values = iter(shas)
-    source = SHA_LINE.sub(lambda m: f"{m[1]}{next(values)}{m[2]}", source)
+    source = SHA_LINE.sub(lambda m: f'{m[1]} "{next(values)}{m[3]}', source)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.",
@@ -60,6 +63,7 @@ def update(path, shas, version=None):
             os.fsync(out.fileno())
         temporary.chmod(path.stat().st_mode & 0o777)
         os.replace(temporary, path)
+        temporary = None
         # Best effort: the formula is already updated, so a failed directory sync must not
         # report the update as failed.
         try:
