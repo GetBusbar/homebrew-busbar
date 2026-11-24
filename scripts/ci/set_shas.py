@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 import tempfile
 
-VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-VERSION_LINE = re.compile(r'^(\s*version ")[^"]+("[ \t]*)$', re.MULTILINE)
+VERSION_COMPONENT = r"(?:0|[1-9][0-9]*)"
+VERSION = re.compile(rf"{VERSION_COMPONENT}\.{VERSION_COMPONENT}\.{VERSION_COMPONENT}")
+VERSION_LINE = re.compile(r'^\s*version "([^"]+)"[ \t]*$', re.MULTILINE)
+SHA256_HEX = r"[0-9a-f]{64}"
 # A bare match identifies a sha256 declaration with invalid syntax.
-SHA_LINE = re.compile(r'^(\s*sha256\b)(?: "([0-9a-f]{64})("[ \t]*)$)?', re.MULTILINE)
+SHA_LINE = re.compile(rf'^(\s*sha256\b)(?: "({SHA256_HEX})("[ \t]*)$)?', re.MULTILINE)
 
 
 def version_tuple(value):
@@ -19,20 +21,25 @@ def version_tuple(value):
     return tuple(int(part) for part in value.split("."))
 
 
-def is_newer(source, version):
-    matches = list(VERSION_LINE.finditer(source))
-    if len(matches) != 1:
+def _newer_version_span(source, version):
+    matches = VERSION_LINE.finditer(source)
+    match = next(matches, None)
+    if match is None or next(matches, None) is not None:
         raise ValueError("expected exactly one explicit formula version")
-    current = matches[0].group(0).strip().split('"')[1]
+    current = match[1]
     try:
         current_tuple = version_tuple(current)
     except ValueError:
         raise ValueError(f"formula version {current!r} is not MAJOR.MINOR.PATCH") from None
-    return version_tuple(version) > current_tuple
+    return match.span(1) if version_tuple(version) > current_tuple else None
+
+
+def is_newer(source, version):
+    return _newer_version_span(source, version) is not None
 
 
 def update(path, shas, version=None):
-    if not shas or any(not re.fullmatch(r"[0-9a-f]{64}", sha) for sha in shas):
+    if not shas or any(not re.fullmatch(SHA256_HEX, sha) for sha in shas):
         raise ValueError("checksums must be 64 lowercase hexadecimal digits")
     unique_shas = set(shas)
     if len(unique_shas) != len(shas):
@@ -44,11 +51,13 @@ def update(path, shas, version=None):
     if len(current) != len(shas):
         raise ValueError("checksum count does not match formula")
     if version is not None:
-        if not is_newer(source, version):
+        span = _newer_version_span(source, version)
+        if span is None:
             raise ValueError("release version must be newer than the formula")
         if not unique_shas.isdisjoint(current):
             raise ValueError("a new release cannot reuse the previous release's checksums")
-        source = VERSION_LINE.sub(lambda m: f"{m[1]}{version}{m[2]}", source)
+        start, end = span
+        source = "".join((source[:start], version, source[end:]))
     elif all(old == new for old, new in zip(current, shas)):
         return
     values = iter(shas)
