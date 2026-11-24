@@ -54,6 +54,32 @@ class FormulaUpdateTests(unittest.TestCase):
         self.assertEqual(self.formula.read_text(), SOURCE)
         self.assertEqual([p.name for p in self.formula.parent.iterdir()], ["example.rb"])
 
+    def test_real_formulae_update_each_archive_checksum_in_place(self):
+        # Run against the shipped formulae, not a synthetic one: every url keeps its own
+        # sha256 line, and the nth checksum lands on the nth sha256 line.
+        root = Path(__file__).resolve().parents[1]
+        for name in ["Formula/busbar.rb", "Formula/busbar-admin.rb"]:
+            with self.subTest(formula=name):
+                original = (root / name).read_text()
+                self.formula.write_text(original)
+                lines = original.splitlines()
+                count = sum(1 for line in lines if line.strip().startswith("sha256 "))
+                self.assertGreater(count, 0)
+                shas = [f"{index:x}" * 64 for index in range(1, count + 1)]
+                result = self.run_script("--version", "999.0.0", *shas)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                updated = self.formula.read_text().splitlines()
+                self.assertEqual(len(updated), len(lines))
+                seen = []
+                for old, new in zip(lines, updated):
+                    if old.strip().startswith("sha256 "):
+                        seen.append(new.strip())
+                    elif old.strip().startswith("version "):
+                        self.assertEqual(new.strip(), 'version "999.0.0"')
+                    else:
+                        self.assertEqual(new, old)
+                self.assertEqual(seen, [f'sha256 "{sha}"' for sha in shas])
+
     def test_options_may_precede_checksums(self):
         result = self.run_script("--version", "1.5.5", "b" * 64)
         self.assertEqual(result.returncode, 0, result.stderr)
