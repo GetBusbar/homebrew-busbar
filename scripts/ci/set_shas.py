@@ -91,7 +91,10 @@ def update(path, shas, version=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("formula", type=Path)
-    parser.add_argument("shas", nargs="*")
+    parser.add_argument(
+        "shas", nargs="*",
+        help="new sha256 values, one per sha256 line, in the order those lines appear in the "
+             "formula (checksums are matched to archives by position only)")
     parser.add_argument("--version")
     parser.add_argument("--check-version")
     args = parser.parse_intermixed_args()  # checksums may follow --version on any Python 3
