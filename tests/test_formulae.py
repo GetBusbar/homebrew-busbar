@@ -54,9 +54,8 @@ class FormulaTests(unittest.TestCase):
 
     def test_readme_upgrade_commands_name_one_formula_each(self):
         lines = re.findall(r"brew upgrade[^\n]*", (ROOT / "README.md").read_text())
-        self.assertTrue(lines)
-        for line in lines:
-            self.assertEqual(len(line.split("brew upgrade", 1)[1].split("#", 1)[0].split()), 1, line)
+        targets = [line.removeprefix("brew upgrade").split("#", 1)[0].split() for line in lines]
+        self.assertCountEqual(targets, [["busbar"], ["busbar-admin"]])
 
     def test_admin_refuses_linux_arm_cleanly(self):
         source = (ROOT / "Formula/busbar-admin.rb").read_text()
