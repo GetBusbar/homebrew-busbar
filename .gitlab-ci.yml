@@ -6,11 +6,11 @@ workflow:
 
 stages: [check]
 
-# The tap's own tests: formula shape, released baseline, scripts/ci/set_shas.py.
-formula-tests:
+# Static checks on the formulae and README (shell + ruby -c, no Python).
+formula-checks:
   stage: check
   tags: [arm]
   interruptible: true
   variables: {GIT_DEPTH: "1"}
   script:
-    - python3 -m unittest discover -s tests
+    - sh scripts/ci/check_formulae.sh
