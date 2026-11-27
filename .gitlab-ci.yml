@@ -9,7 +9,7 @@ stages: [check]
 # Static checks on the formulae and README (shell + ruby -c, no Python).
 formula-checks:
   stage: check
-  tags: [arm]
+  tags: [native] # ordinary check: class native (Mac host), run once
   interruptible: true
   variables: {GIT_DEPTH: "1"}
   script:
