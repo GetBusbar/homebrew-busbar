@@ -1,0 +1,16 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+stages: [check]
+
+# The tap's own tests: formula shape, released baseline, scripts/ci/set_shas.py.
+formula-tests:
+  stage: check
+  tags: [arm]
+  interruptible: true
+  variables: {GIT_DEPTH: "1"}
+  script:
+    - python3 -m unittest discover -s tests
