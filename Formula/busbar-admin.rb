@@ -7,7 +7,7 @@ class BusbarAdmin < Formula
   version "0.2.4"
   license "Apache-2.0"
 
-  BASE = "https://github.com/GetBusbar/busbar-admin/releases/download/v#{version}".freeze
+  BASE = "https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{version}".freeze
 
   on_macos do
     on_arm do
