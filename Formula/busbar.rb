@@ -1,6 +1,6 @@
 # Busbar — single-binary LLM gateway (your AI control plane).
 # This formula installs the prebuilt release binary from GitHub Releases.
-# Version + checksums are updated by hand with scripts/ci/set_shas.py.
+# Version + checksums are updated by hand with tools/ci-checks (cargo run --manifest-path tools/ci-checks/Cargo.toml -- --help).
 class Busbar < Formula
   desc "Single-binary LLM gateway — one API in front of every model and provider"
   homepage "https://getbusbar.com"
