@@ -1,6 +1,6 @@
 # busbar-admin — the human-facing CLI for the Busbar gateway's admin API.
 # Installs the prebuilt release binary from GitHub Releases.
-# Version + checksums are updated by hand with scripts/ci/set_shas.py.
+# Version + checksums are updated by hand with tools/ci-checks (cargo run --manifest-path tools/ci-checks/Cargo.toml -- --help).
 class BusbarAdmin < Formula
   desc "CLI for the Busbar gateway admin API (info, keys, hooks, config)"
   homepage "https://getbusbar.com/docs/sdks/#busbar-admin-cli"
