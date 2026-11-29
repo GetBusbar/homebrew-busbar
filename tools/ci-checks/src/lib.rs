@@ -132,8 +132,31 @@ fn sha_line(line: &str) -> Option<Option<usize>> {
     Some(None)
 }
 
+/// A regular file proven to resolve inside the root it was confined to (see [`confine`]); the
+/// only handle this tool reads or replaces a formula through.
+#[derive(Debug)]
+pub struct Confined(PathBuf);
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+impl Confined {
+    /// The canonical path, inside the root.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The whole file as text.
+    pub fn read(&self) -> Result<String> {
+        fs::read_to_string(&self.0).map_err(|e| format!("{}: {}", self.0.display(), e))
+    }
+
+    /// Replaces the file with `contents` atomically, keeping its permission bits.
+    pub fn replace(&self, contents: &str) -> Result<()> {
+        write_atomically(&self.0, contents)
+    }
+}
+
+/// Only reachable through [`Confined::replace`], so `path` is always a confined, canonical file.
 fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     let io = |e: std::io::Error| format!("{}: {}", path.display(), e);
     let parent: PathBuf = match path.parent() {
@@ -180,7 +203,7 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
 /// Resolves `path` against `root` and refuses anything that leaves it: parent (`..`)
 /// components, absolute paths outside the root, and symlinks that escape it.
 /// Returns the canonical path, which is the only form that is ever read or written.
-pub fn confine(root: &Path, path: &Path) -> Result<PathBuf> {
+pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -204,7 +227,7 @@ pub fn confine(root: &Path, path: &Path) -> Result<PathBuf> {
     if !canonical.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    Ok(canonical)
+    Ok(Confined(canonical))
 }
 
 pub fn update(root: &Path, path: &Path, shas: &[String], version: Option<&str>) -> Result<()> {
@@ -217,9 +240,8 @@ pub fn update(root: &Path, path: &Path, shas: &[String], version: Option<&str>) 
     if unique.len() != shas.len() {
         return Err("duplicate checksums: each platform archive has its own sha256".to_string());
     }
-    let path = confine(root, path)?;
-    let path = path.as_path();
-    let mut source = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let formula = confine(root, path)?;
+    let mut source = formula.read()?;
     let found: Vec<Option<usize>> = lines(&source)
         .filter_map(|(_, line)| sha_line(line))
         .collect();
@@ -263,7 +285,7 @@ pub fn update(root: &Path, path: &Path, shas: &[String], version: Option<&str>) 
             _ => out.push_str(line),
         }
     }
-    write_atomically(path, &out)
+    formula.replace(&out)
 }
 
 /// Runs the tool for `args` (without the program name); Ok holds the text for stdout.
@@ -322,8 +344,7 @@ pub fn run_in(root: &Path, args: &[String]) -> std::result::Result<String, Failu
             ));
         }
         let formula = confine(root, &formula).map_err(Failure::Error)?;
-        let source = fs::read_to_string(&formula)
-            .map_err(|e| Failure::Error(format!("{}: {}", formula.display(), e)))?;
+        let source = formula.read().map_err(Failure::Error)?;
         let newer = is_newer(&source, &candidate).map_err(Failure::Error)?;
         return Ok(format!("{}\n", if newer { "newer" } else { "current" }));
     }
