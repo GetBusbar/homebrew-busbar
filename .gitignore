@@ -1,3 +1,6 @@
 .DS_Store
 __pycache__/
 Formula/.*.tmp
+
+/tools/ci-checks/target
+/.cargo-home
