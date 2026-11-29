@@ -553,6 +553,46 @@ mod tests {
     }
 
     #[test]
+    fn cli_refuses_parent_components() {
+        let dir = Dir::new("dotdot");
+        let path = dir.write(&formula("1.0.0", &two('a', 'b')));
+        let sneaky = dir
+            .0
+            .join("..")
+            .join(dir.0.file_name().unwrap())
+            .join("busbar.rb");
+        assert!(sneaky.exists());
+        let file = sneaky.to_str().unwrap();
+        assert!(matches!(
+            run(&args(&[file, "--check-version", "1.0.1"])),
+            Err(Failure::Error(_))
+        ));
+        assert!(matches!(
+            run(&args(&[file, &hex('c'), &hex('d')])),
+            Err(Failure::Error(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            formula("1.0.0", &two('a', 'b'))
+        );
+    }
+
+    #[test]
+    fn cli_refuses_paths_outside_the_working_directory() {
+        let dir = Dir::new("outside");
+        let path = dir.write(&formula("1.0.0", &two('a', 'b')));
+        let file = path.to_str().unwrap();
+        assert!(matches!(
+            run(&args(&[file, &hex('c'), &hex('d')])),
+            Err(Failure::Error(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            formula("1.0.0", &two('a', 'b'))
+        );
+    }
+
+    #[test]
     fn cli_check_version_reports_newer_or_current() {
         let dir = Dir::new("check");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
