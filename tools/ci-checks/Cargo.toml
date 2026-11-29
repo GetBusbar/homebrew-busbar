@@ -1,0 +1,12 @@
+[package]
+name = "ci-checks"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Formula maintenance and CI checks (std only)."
+
+[[bin]]
+name = "set-shas"
+path = "src/main.rs"
+
+[dependencies]
