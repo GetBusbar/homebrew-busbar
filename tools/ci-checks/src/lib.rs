@@ -177,7 +177,37 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn update(path: &Path, shas: &[String], version: Option<&str>) -> Result<()> {
+/// Resolves `path` against `root` and refuses anything that leaves it: parent (`..`)
+/// components, absolute paths outside the root, and symlinks that escape it.
+/// Returns the canonical path, which is the only form that is ever read or written.
+pub fn confine(root: &Path, path: &Path) -> Result<PathBuf> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{}: path must not contain '..' components",
+            path.display()
+        ));
+    }
+    let canonical_root =
+        fs::canonicalize(root).map_err(|e| format!("{}: {}", root.display(), e))?;
+    let canonical = fs::canonicalize(canonical_root.join(path))
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "{}: path resolves outside the working directory {}",
+            path.display(),
+            canonical_root.display()
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    Ok(canonical)
+}
+
+pub fn update(root: &Path, path: &Path, shas: &[String], version: Option<&str>) -> Result<()> {
     if shas.is_empty() || shas.iter().any(|s| !is_sha256(s)) {
         return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
     }
@@ -187,6 +217,8 @@ pub fn update(path: &Path, shas: &[String], version: Option<&str>) -> Result<()>
     if unique.len() != shas.len() {
         return Err("duplicate checksums: each platform archive has its own sha256".to_string());
     }
+    let path = confine(root, path)?;
+    let path = path.as_path();
     let mut source = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let found: Vec<Option<usize>> = lines(&source)
         .filter_map(|(_, line)| sha_line(line))
@@ -236,6 +268,13 @@ pub fn update(path: &Path, shas: &[String], version: Option<&str>) -> Result<()>
 
 /// Runs the tool for `args` (without the program name); Ok holds the text for stdout.
 pub fn run(args: &[String]) -> std::result::Result<String, Failure> {
+    let root = std::env::current_dir()
+        .map_err(|e| Failure::Error(format!("cannot determine the working directory: {}", e)))?;
+    run_in(&root, args)
+}
+
+/// Like `run`, but the formula must live under `root`.
+pub fn run_in(root: &Path, args: &[String]) -> std::result::Result<String, Failure> {
     let mut positional: Vec<String> = Vec::new();
     let mut version: Option<String> = None;
     let mut check: Option<String> = None;
@@ -282,12 +321,13 @@ pub fn run(args: &[String]) -> std::result::Result<String, Failure> {
                 "--check-version cannot update the formula".to_string(),
             ));
         }
+        let formula = confine(root, &formula).map_err(Failure::Error)?;
         let source = fs::read_to_string(&formula)
             .map_err(|e| Failure::Error(format!("{}: {}", formula.display(), e)))?;
         let newer = is_newer(&source, &candidate).map_err(Failure::Error)?;
         return Ok(format!("{}\n", if newer { "newer" } else { "current" }));
     }
-    update(&formula, &positional, version.as_deref()).map_err(Failure::Error)?;
+    update(root, &formula, &positional, version.as_deref()).map_err(Failure::Error)?;
     Ok(String::new())
 }
 
@@ -400,7 +440,7 @@ mod tests {
     fn updates_checksums_in_order_and_keeps_formatting() {
         let dir = Dir::new("order");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
-        update(&path, &two('c', 'd'), None).unwrap();
+        update(&dir.0, &path, &two('c', 'd'), None).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             formula("1.0.0", &two('c', 'd'))
@@ -413,7 +453,7 @@ mod tests {
         let dir = Dir::new("noop");
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
-        update(&path, &two('a', 'b'), None).unwrap();
+        update(&dir.0, &path, &two('a', 'b'), None).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
     }
@@ -422,7 +462,7 @@ mod tests {
     fn updates_version_and_checksums_together() {
         let dir = Dir::new("version");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
-        update(&path, &two('c', 'd'), Some("1.0.1")).unwrap();
+        update(&dir.0, &path, &two('c', 'd'), Some("1.0.1")).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             formula("1.0.1", &two('c', 'd'))
@@ -437,14 +477,14 @@ mod tests {
             let original = formula("1.0.0", &two('a', 'b'));
             let path = dir.write(&original);
             assert_eq!(
-                update(&path, &two('c', 'd'), Some(candidate)).unwrap_err(),
+                update(&dir.0, &path, &two('c', 'd'), Some(candidate)).unwrap_err(),
                 "release version must be newer than the formula"
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
         let dir = Dir::new("invalid");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
-        assert!(update(&path, &two('c', 'd'), Some("1.0")).is_err());
+        assert!(update(&dir.0, &path, &two('c', 'd'), Some("1.0")).is_err());
     }
 
     #[test]
@@ -453,7 +493,7 @@ mod tests {
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
         assert_eq!(
-            update(&path, &two('c', 'a'), Some("1.0.1")).unwrap_err(),
+            update(&dir.0, &path, &two('c', 'a'), Some("1.0.1")).unwrap_err(),
             "a new release cannot reuse the previous release's checksums"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -465,20 +505,23 @@ mod tests {
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
         let message = "checksums must be 64 lowercase hexadecimal digits";
-        assert_eq!(update(&path, &[], None).unwrap_err(), message);
+        assert_eq!(update(&dir.0, &path, &[], None).unwrap_err(), message);
         for bad in [hex('A'), "a".repeat(63), "a".repeat(65), hex('g')] {
-            assert_eq!(update(&path, &[hex('c'), bad], None).unwrap_err(), message);
+            assert_eq!(
+                update(&dir.0, &path, &[hex('c'), bad], None).unwrap_err(),
+                message
+            );
         }
         assert_eq!(
-            update(&path, &two('c', 'c'), None).unwrap_err(),
+            update(&dir.0, &path, &two('c', 'c'), None).unwrap_err(),
             "duplicate checksums: each platform archive has its own sha256"
         );
         assert_eq!(
-            update(&path, &[hex('c')], None).unwrap_err(),
+            update(&dir.0, &path, &[hex('c')], None).unwrap_err(),
             "checksum count does not match formula"
         );
         assert_eq!(
-            update(&path, &[hex('c'), hex('d'), hex('e')], None).unwrap_err(),
+            update(&dir.0, &path, &[hex('c'), hex('d'), hex('e')], None).unwrap_err(),
             "checksum count does not match formula"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -501,7 +544,7 @@ mod tests {
             );
             let path = dir.write(&source);
             assert_eq!(
-                update(&path, &two('c', 'd'), None).unwrap_err(),
+                update(&dir.0, &path, &two('c', 'd'), None).unwrap_err(),
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)",
                 "{}",
                 line
@@ -518,7 +561,7 @@ mod tests {
             hex('a')
         );
         let path = dir.write(&source);
-        update(&path, &[hex('b')], None).unwrap();
+        update(&dir.0, &path, &[hex('b')], None).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
@@ -533,7 +576,7 @@ mod tests {
         let dir = Dir::new("mode");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        update(&path, &two('c', 'd'), None).unwrap();
+        update(&dir.0, &path, &two('c', 'd'), None).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
@@ -544,7 +587,7 @@ mod tests {
     fn missing_formula_is_an_error() {
         let dir = Dir::new("missing");
         let path = dir.0.join("absent.rb");
-        assert!(update(&path, &two('c', 'd'), None).is_err());
+        assert!(update(&dir.0, &path, &two('c', 'd'), None).is_err());
         assert!(dir.leftovers().is_empty());
     }
 
@@ -578,6 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn symlinks_cannot_escape_the_root() {
+        let inside = Dir::new("link-inside");
+        let outside = Dir::new("link-outside");
+        let target = outside.write(&formula("1.0.0", &two('a', 'b')));
+        let link = inside.0.join("link.rb");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = link.to_str().unwrap();
+        assert!(matches!(
+            run_in(&inside.0, &args(&[file, &hex('c'), &hex('d')])),
+            Err(Failure::Error(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            formula("1.0.0", &two('a', 'b'))
+        );
+        assert!(confine(&inside.0, Path::new("link.rb")).is_err());
+        let ok = inside.write(&formula("1.0.0", &two('a', 'b')));
+        assert!(confine(&inside.0, Path::new("busbar.rb")).is_ok());
+        assert!(confine(&inside.0, &ok).is_ok());
+        assert!(confine(&inside.0, Path::new("sub/../busbar.rb")).is_err());
+    }
+    #[test]
     fn cli_refuses_paths_outside_the_working_directory() {
         let dir = Dir::new("outside");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
@@ -598,29 +663,29 @@ mod tests {
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
         let file = path.to_str().unwrap();
         assert_eq!(
-            run(&args(&[file, "--check-version", "1.0.1"])).unwrap(),
+            run_in(&dir.0, &args(&[file, "--check-version", "1.0.1"])).unwrap(),
             "newer\n"
         );
         assert_eq!(
-            run(&args(&[file, "--check-version=1.0.0"])).unwrap(),
+            run_in(&dir.0, &args(&[file, "--check-version=1.0.0"])).unwrap(),
             "current\n"
         );
         assert!(matches!(
-            run(&args(&[file, "--check-version", "1.0.1", &hex('c')])),
+            run_in(
+                &dir.0,
+                &args(&[file, "--check-version", "1.0.1", &hex('c')])
+            ),
             Err(Failure::Usage(_))
         ));
         assert!(matches!(
-            run(&args(&[
-                file,
-                "--check-version",
-                "1.0.1",
-                "--version",
-                "1.0.1"
-            ])),
+            run_in(
+                &dir.0,
+                &args(&[file, "--check-version", "1.0.1", "--version", "1.0.1"])
+            ),
             Err(Failure::Usage(_))
         ));
         assert!(matches!(
-            run(&args(&[file, "--check-version", "bogus"])),
+            run_in(&dir.0, &args(&[file, "--check-version", "bogus"])),
             Err(Failure::Error(_))
         ));
     }
@@ -632,7 +697,7 @@ mod tests {
         let file = path.to_str().unwrap();
         let (c, d) = (hex('c'), hex('d'));
         assert_eq!(
-            run(&args(&[file, "--version", "1.0.1", &c, &d])).unwrap(),
+            run_in(&dir.0, &args(&[file, "--version", "1.0.1", &c, &d])).unwrap(),
             ""
         );
         assert_eq!(
