@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ci_checks::run;
+use ci_checks::run_in;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{}", name));
@@ -47,7 +47,7 @@ fn rust_port_reproduces_recorded_python_output() {
         args.extend(shas.iter().cloned());
         args.push("--version".to_string());
         args.push(version.clone());
-        run(&args).unwrap_or_else(|e| panic!("{}: set-shas failed: {:?}", name, e));
+        run_in(&work, &args).unwrap_or_else(|e| panic!("{}: set-shas failed: {:?}", name, e));
         let produced = fs::read(&formula).unwrap();
         assert!(
             produced == after,
@@ -59,11 +59,14 @@ fn rust_port_reproduces_recorded_python_output() {
 
         // The BEFORE formula must be reported older than the version, AFTER current.
         let check = |file: &Path| {
-            run(&[
-                file.to_string_lossy().into_owned(),
-                "--check-version".to_string(),
-                version.clone(),
-            ])
+            run_in(
+                &work,
+                &[
+                    file.to_string_lossy().into_owned(),
+                    "--check-version".to_string(),
+                    version.clone(),
+                ],
+            )
             .unwrap()
         };
         fs::write(work.join("after.rb"), &after).unwrap();
