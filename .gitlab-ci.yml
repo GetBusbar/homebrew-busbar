@@ -2,6 +2,8 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    # qa and main take changes only by merge request: their push pipeline checks the merged state.
+    - if: '$CI_COMMIT_BRANCH =~ /^(qa|main)$/'
     - if: '$CI_PIPELINE_SOURCE == "web"'
 
 stages: [check]
@@ -9,23 +11,34 @@ stages: [check]
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
 
-# Static checks on the formulae and README (shell + ruby -c, no Python).
-formula-checks:
+# The shared shape of both checks. Pending time on the pool counts against the timeout.
+.native-check:
   stage: check
-  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary check: class native (Mac host), run once
   interruptible: true
-  variables: {GIT_DEPTH: "1"}
-  script:
-    - sh scripts/ci/check_formulae.sh
-
-# Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
-ci-checks:
-  stage: check
-  tags: ["native${BUSBAR_POOL_SUFFIX}"]
-  interruptible: true
+  timeout: 30m
   variables:
     BUSBAR_JOB_SIZE: S
     GIT_DEPTH: "1"
+
+# The formulae and README: a Ruby parse (ruby -c) and the tap's structural checks (scripts/ci/check_formulae.sh),
+# plus its self-test (a formula with a syntax error must fail). No Python.
+formula-checks:
+  extends: .native-check
+  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary check: class native (Mac host), run once
+  script:
+    - sh scripts/ci/check_formulae.sh
+    - sh scripts/ci/test_check_formulae.sh
+
+# Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
+# A merge request runs them only when the crate or this file changes (a formula bump does not); branch pipelines always.
+ci-checks:
+  extends: .native-check
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: [tools/ci-checks/**/*, .gitlab-ci.yml]
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
+  variables:
     RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
   script:
