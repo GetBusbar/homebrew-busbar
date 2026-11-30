@@ -12,7 +12,7 @@ variables:
 # Static checks on the formulae and README (shell + ruby -c, no Python).
 formula-checks:
   stage: check
-  tags: [native] # ordinary check: class native (Mac host), run once
+  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary check: class native (Mac host), run once
   interruptible: true
   variables: {GIT_DEPTH: "1"}
   script:
@@ -21,7 +21,7 @@ formula-checks:
 # Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
 ci-checks:
   stage: check
-  tags: [native]
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
   variables:
     BUSBAR_JOB_SIZE: S
