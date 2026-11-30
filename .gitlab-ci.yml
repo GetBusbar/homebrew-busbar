@@ -52,6 +52,9 @@ ci-pool-tags:
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
   script:
+    - |   # no job or default timeout below 3h: the dispatcher claims every job and a claimed job's GitLab timeout starts at the claim (queue plus run); the 15-minute run budget is the dispatcher's (W-DISPATCH)
+      bad=$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*timeout:[[:space:]]*["0-9]/ && $0 !~ /timeout:[[:space:]]*"?([3-9]|[1-9][0-9]+)[[:space:]]*(h|hours?)([[:space:]"]|$)/ { print FILENAME":"FNR": "$0 }' .gitlab-ci.yml)
+      if [ -n "$bad" ]; then echo "FAIL: a timeout below 3h (write it in hours, 3h or more):"; echo "$bad"; exit 1; fi
     - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
       bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
