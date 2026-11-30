@@ -6,10 +6,13 @@ workflow:
 
 stages: [check]
 
+variables:
+  BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
+
 # Static checks on the formulae and README (shell + ruby -c, no Python).
 formula-checks:
   stage: check
-  tags: [native] # ordinary check: class native (Mac host), run once
+  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary check: class native (Mac host), run once
   interruptible: true
   variables: {GIT_DEPTH: "1"}
   script:
@@ -18,7 +21,7 @@ formula-checks:
 # Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
 ci-checks:
   stage: check
-  tags: [native]
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
   variables:
     BUSBAR_JOB_SIZE: S
@@ -27,3 +30,16 @@ ci-checks:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
   script:
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
+
+# Protected-ref pipelines (dev, main, qa, tags) must take protected runners: GitLab hands a protected job to
+# an unprotected runner that merge request code shares. BUSBAR_POOL_SUFFIX is a protected group variable
+# ("-protected" on protected refs, empty elsewhere), so a class tag is written "native${BUSBAR_POOL_SUFFIX}".
+ci-pool-tags:
+  stage: check
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
+  interruptible: true
+  script:
+    - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
+      bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
+      if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
+      grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
