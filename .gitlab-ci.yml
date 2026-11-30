@@ -17,6 +17,7 @@ formula-checks:
   variables: {GIT_DEPTH: "1"}
   script:
     - sh scripts/ci/check_formulae.sh
+    - sh scripts/ci/test_check_formulae.sh
 
 # Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
 ci-checks:
