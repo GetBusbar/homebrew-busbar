@@ -1,10 +1,13 @@
 #!/bin/sh
-# Static checks on the Homebrew formulae (shell + grep only; no Python, no ruby).
+# Checks on the Homebrew formulae: a Ruby parse (ruby -c, the macOS system ruby on the native host) plus structural
+# greps for the tap conventions. No Python.
 set -eu
 fail=0
 err() { echo "FAIL: $*" >&2; fail=1; }
+command -v ruby >/dev/null || { echo "FAIL: no ruby on this host; the formulae cannot be parsed" >&2; exit 1; }
 for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
-  # No ruby in the CI image: structural checks only (the tap's `brew style` runs on the maintainer's machine).
+  # A real parse: a formula with a syntax error fails here (`brew style`/`brew audit` still run on the maintainer's machine).
+  ruby -c "$f" >/dev/null || err "$f: Ruby syntax error (ruby -c)"
   grep -Eq '^class [A-Z][A-Za-z0-9]* < Formula$' "$f" || err "$f: missing 'class X < Formula'"
   [ "$(tail -n 1 "$f")" = "end" ] || err "$f: last line must be 'end'"
   opens=$(grep -Ec '^[[:space:]]*(class|def|if|unless|case|on_[a-z_]+|livecheck|test|resource|service|head)[[:space:]].*\bdo\b|^[[:space:]]*(class|def|if|unless|case)\b|[[:space:]]do([[:space:]]*\|[^|]*\|)?[[:space:]]*$' "$f")
