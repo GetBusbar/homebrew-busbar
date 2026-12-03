@@ -55,6 +55,13 @@ ci-pool-tags:
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
   script:
+    - |
+      awk '
+        /^ci-pool-tags:/ { guard = 1; next }
+        /^[^[:space:]#]/ { guard = 0 }
+        guard && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { unix = 1 }
+        END { if (!unix) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
+      ' .gitlab-ci.yml
     - |   # no job or default timeout below 3h: the dispatcher claims every job and a claimed job's GitLab timeout starts at the claim (queue plus run); the 15-minute run budget is the dispatcher's (W-DISPATCH)
       bad=$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*timeout:[[:space:]]*["0-9]/ && $0 !~ /timeout:[[:space:]]*"?([3-9]|[1-9][0-9]+)[[:space:]]*(h|hours?)([[:space:]"]|$)/ { print FILENAME":"FNR": "$0 }' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: a timeout below 3h (write it in hours, 3h or more):"; echo "$bad"; exit 1; fi
