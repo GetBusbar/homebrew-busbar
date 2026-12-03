@@ -1,6 +1,11 @@
 default:
   timeout: 3h # GitLab counts the dispatcher queue plus the run; the 15-minute run budget is enforced by the dispatcher (W-DISPATCH), not here
 
+include:
+  - local: .gitlab/ci/protected-unix-guard.yml
+    rules:
+      - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
+
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
