@@ -23,7 +23,7 @@ variables:
   interruptible: true
   timeout: 3h
   variables:
-    BUSBAR_JOB_SIZE: S
+    DISPATCH_JOB_SIZE: S
     GIT_DEPTH: "1"
 
 # The formulae and README: a Ruby parse (ruby -c) and the tap's structural checks (scripts/ci/check_formulae.sh),
