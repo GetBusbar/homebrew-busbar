@@ -3,6 +3,9 @@ default:
 
 workflow:
   rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH =~ /^(qa|main)$/ || $CI_PIPELINE_SOURCE == "web")'
+      variables:
+        BUSBAR_POOL_SUFFIX: "-protected"
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     # qa and main take changes only by merge request: their push pipeline checks the merged state.
@@ -47,25 +50,18 @@ ci-checks:
   script:
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
 
-# Keep protected refs on a protected runner while nix-protected routing is unverified.
+# The dispatcher runs the portable guard on the Unix class for the ref.
 ci-pool-tags:
   stage: check
-  tags: ["${BUSBAR_GUARD_TAG}"]
+  tags: ["nix${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
-  rules:
-    - if: '$CI_COMMIT_REF_PROTECTED == "true"'
-      variables:
-        BUSBAR_GUARD_TAG: mac-protected
-    - when: on_success
-      variables:
-        BUSBAR_GUARD_TAG: nix
   script:
     - |
       awk '
         /^ci-pool-tags:/ { guard = 1; next }
         /^[^[:space:]#]/ { guard = 0 }
-        guard && /^  tags: \["\$\{BUSBAR_GUARD_TAG\}"\]/ { routed = 1 }
-        END { if (!routed) { print "ci-pool-tags must use its ref-specific runner tag"; exit 1 } }
+        guard && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { routed = 1 }
+        END { if (!routed) { print "ci-pool-tags must use the Unix runner class for the ref"; exit 1 } }
       ' .gitlab-ci.yml
     - |   # no job or default timeout below 3h: the dispatcher claims every job and a claimed job's GitLab timeout starts at the claim (queue plus run); the 15-minute run budget is the dispatcher's (W-DISPATCH)
       bad=$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*timeout:[[:space:]]*["0-9]/ && $0 !~ /timeout:[[:space:]]*"?([3-9]|[1-9][0-9]+)[[:space:]]*(h|hours?)([[:space:]"]|$)/ { print FILENAME":"FNR": "$0 }' .gitlab-ci.yml)
