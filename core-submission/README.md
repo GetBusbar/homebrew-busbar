@@ -8,7 +8,7 @@ binary for fast local installs).
 source. This `busbar.rb` does that (`depends_on "rust" => :build`, `cargo install`),
 and has been verified locally:
 
-- builds from the `v1.4.0` source tarball (full Rust tree incl. jemalloc) — ~90s
+- builds from the `v1.5.5` source tarball (`crates/busbar` on 1.5.x; `dist/default` on 1.6+ / `--HEAD`)
 - `brew test` passes (`busbar --version`)
 - `brew audit --new --strict` → exit 0
 - `brew style` → no offenses
