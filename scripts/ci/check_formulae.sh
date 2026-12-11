@@ -10,9 +10,7 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
   ruby -c "$f" >/dev/null || err "$f: Ruby syntax error (ruby -c)"
   grep -Eq '^class [A-Z][A-Za-z0-9]* < Formula$' "$f" || err "$f: missing 'class X < Formula'"
   [ "$(tail -n 1 "$f")" = "end" ] || err "$f: last line must be 'end'"
-  opens=$(grep -Ec '^[[:space:]]*(class|def|if|unless|case|on_[a-z_]+|livecheck|test|resource|service|head)[[:space:]].*\bdo\b|^[[:space:]]*(class|def|if|unless|case)\b|[[:space:]]do([[:space:]]*\|[^|]*\|)?[[:space:]]*$' "$f")
-  closes=$(grep -Ec '^[[:space:]]*end[[:space:]]*$' "$f")
-  [ "$opens" -eq "$closes" ] || err "$f: block openers ($opens) and end lines ($closes) differ"
+  ! grep -q 'BUSBAR_PROVIDERS' "$f" || err "$f: references retired BUSBAR_PROVIDERS env var"
 done
 for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   n=$(grep -Ec '^  version "[0-9]+\.[0-9]+\.[0-9]+"$' "$f")

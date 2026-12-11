@@ -1,5 +1,6 @@
 default:
   timeout: 3h # GitLab counts the dispatcher queue plus the run; the 15-minute run budget is enforced by the dispatcher (W-DISPATCH), not here
+  retry: { max: 2, when: [runner_system_failure, scheduler_failure] } # transient runner/scheduler failures only (never stuck_or_timeout_failure)
 
 workflow:
   rules:

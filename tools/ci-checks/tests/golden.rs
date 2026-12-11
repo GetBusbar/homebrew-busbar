@@ -1,14 +1,15 @@
 //! Golden-equivalence test: for every committed real bump (fixtures extracted from git
-//! history, where the formula was produced by the former set_shas.py), running the Rust
-//! port on the BEFORE formula with the recorded inputs must reproduce AFTER byte for byte.
+//! history), running `set-shas` on the BEFORE formula with archive-bound checksums
+//! (both via `--checksums SHA256SUMS` and via `ASSET=SHA256`, even in reversed order)
+//! must reproduce AFTER byte for byte, while bare positional checksums must be rejected.
 //!
 //! Each tests/golden/<commit>/ holds before.rb, after.rb and inputs.txt (first line the
-//! version, remaining lines the sha256 values in formula order).
+//! version, remaining lines `<sha256>  <archive>`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ci_checks::run_in;
+use ci_checks::{run_in, verify_formula, Failure};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{}", name));
@@ -18,7 +19,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
-fn rust_port_reproduces_recorded_python_output() {
+fn archive_bound_matching_reproduces_recorded_formulae() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
         .unwrap()
@@ -38,26 +39,80 @@ fn rust_port_reproduces_recorded_python_output() {
         let inputs = fs::read_to_string(dir.join("inputs.txt")).unwrap();
         let mut lines = inputs.lines().map(|l| l.trim().to_string());
         let version = lines.next().unwrap();
-        let shas: Vec<String> = lines.filter(|l| !l.is_empty()).collect();
+        let entries: Vec<(String, String)> = lines
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let mut parts = l.split_whitespace();
+                let sha = parts.next().unwrap().to_string();
+                let asset = parts.next().unwrap().to_string();
+                assert!(parts.next().is_none(), "{}: unexpected extra token", name);
+                (sha, asset)
+            })
+            .collect();
 
         let work = scratch(&name);
+
+        // 1. --checksums SHA256SUMS in reversed order reproduces AFTER byte for byte.
         let formula = work.join("formula.rb");
         fs::write(&formula, &before).unwrap();
-        let mut args = vec![formula.to_string_lossy().into_owned()];
-        args.extend(shas.iter().cloned());
-        args.push("--version".to_string());
-        args.push(version.clone());
-        run_in(&work, &args).unwrap_or_else(|e| panic!("{}: set-shas failed: {:?}", name, e));
+        let sums = work.join("SHA256SUMS");
+        let reversed_sums: String = entries
+            .iter()
+            .rev()
+            .map(|(sha, asset)| format!("{}  {}\n", sha, asset))
+            .collect();
+        fs::write(&sums, reversed_sums).unwrap();
+        let args = vec![
+            formula.to_string_lossy().into_owned(),
+            "--checksums".to_string(),
+            sums.to_string_lossy().into_owned(),
+            "--version".to_string(),
+            version.clone(),
+        ];
+        run_in(&work, &args)
+            .unwrap_or_else(|e| panic!("{}: set-shas --checksums failed: {:?}", name, e));
         let produced = fs::read(&formula).unwrap();
         assert!(
             produced == after,
-            "{}: output differs from the recorded formula\n--- produced ---\n{}\n--- recorded ---\n{}",
+            "{}: --checksums output differs from recorded formula\n--- produced ---\n{}\n--- recorded ---\n{}",
             name,
             String::from_utf8_lossy(&produced),
             String::from_utf8_lossy(&after)
         );
 
-        // The BEFORE formula must be reported older than the version, AFTER current.
+        // 2. Explicit ASSET=SHA256 pairs in reversed order also reproduce AFTER byte for byte.
+        fs::write(&formula, &before).unwrap();
+        let mut pair_args = vec![formula.to_string_lossy().into_owned()];
+        for (sha, asset) in entries.iter().rev() {
+            pair_args.push(format!("{}={}", asset, sha));
+        }
+        pair_args.push("--version".to_string());
+        pair_args.push(version.clone());
+        run_in(&work, &pair_args)
+            .unwrap_or_else(|e| panic!("{}: set-shas ASSET=SHA256 failed: {:?}", name, e));
+        let produced = fs::read(&formula).unwrap();
+        assert!(
+            produced == after,
+            "{}: ASSET=SHA256 output differs from recorded formula",
+            name
+        );
+
+        // 3. Bare positional SHAs must be rejected without modifying the formula.
+        fs::write(&formula, &before).unwrap();
+        let mut positional_args = vec![formula.to_string_lossy().into_owned()];
+        for (sha, _) in &entries {
+            positional_args.push(sha.clone());
+        }
+        positional_args.push("--version".to_string());
+        positional_args.push(version.clone());
+        assert!(
+            matches!(run_in(&work, &positional_args), Err(Failure::Error(_))),
+            "{}: bare positional checksums should be rejected",
+            name
+        );
+        assert_eq!(fs::read(&formula).unwrap(), before, "{}", name);
+
+        // 4. BEFORE is older than the version, AFTER is current.
         let check = |file: &Path| {
             run_in(
                 &work,
@@ -75,4 +130,32 @@ fn rust_port_reproduces_recorded_python_output() {
         assert_eq!(check(&work.join("before.rb")), "newer\n", "{}", name);
         let _ = fs::remove_dir_all(&work);
     }
+}
+
+#[test]
+fn live_tap_formulae_have_valid_arch_url_bindings() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    let busbar_src = fs::read_to_string(repo_root.join("Formula/busbar.rb")).unwrap();
+    let busbar_assets = verify_formula(&busbar_src).unwrap();
+    assert_eq!(
+        busbar_assets,
+        vec![
+            "busbar-aarch64-apple-darwin.tar.gz",
+            "busbar-x86_64-apple-darwin.tar.gz",
+            "busbar-aarch64-unknown-linux-gnu.tar.gz",
+            "busbar-x86_64-unknown-linux-gnu.tar.gz",
+        ]
+    );
+
+    let admin_src = fs::read_to_string(repo_root.join("Formula/busbar-admin.rb")).unwrap();
+    let admin_assets = verify_formula(&admin_src).unwrap();
+    assert_eq!(admin_assets.len(), 3);
+    assert!(admin_assets[0].ends_with("-aarch64-apple-darwin.tar.gz"));
+    assert!(admin_assets[1].ends_with("-x86_64-apple-darwin.tar.gz"));
+    assert!(admin_assets[2].ends_with("-x86_64-unknown-linux-gnu.tar.gz"));
 }

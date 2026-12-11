@@ -1,4 +1,4 @@
 0.2.2
-2f954c10952405adedd389fa45938444105947d9e95c75bd09cad8fca9ec2daa
-59b6acee7aad479751c0dfc3801e7585106b3e95236ae6ad70b09e5a17b146e7
-2cd3fdea6e55bd7c9df56f35dddff1422cebe6adbc2d24dcb650c52466cc8aeb
+2f954c10952405adedd389fa45938444105947d9e95c75bd09cad8fca9ec2daa  busbar-admin-v0.2.2-aarch64-apple-darwin.tar.gz
+59b6acee7aad479751c0dfc3801e7585106b3e95236ae6ad70b09e5a17b146e7  busbar-admin-v0.2.2-x86_64-apple-darwin.tar.gz
+2cd3fdea6e55bd7c9df56f35dddff1422cebe6adbc2d24dcb650c52466cc8aeb  busbar-admin-v0.2.2-x86_64-unknown-linux-gnu.tar.gz
