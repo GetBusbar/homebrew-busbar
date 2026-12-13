@@ -378,15 +378,59 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
     Some((Heredoc { tag, indented }, input.len() - tail.len()))
 }
 
-// Lex the subset used by formula declarations. Keep original byte offsets for edits and
-// preserve quote state across lines so string and heredoc bodies cannot supply declarations.
+struct PercentLiteral {
+    open: u8,
+    close: u8,
+    depth: usize,
+}
+
+fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)> {
+    let mut offset = 1;
+    let typed = matches!(
+        *bytes.get(offset)?,
+        b'q' | b'Q' | b'w' | b'W' | b'i' | b'I' | b'r' | b's' | b'x'
+    );
+    if typed {
+        offset += 1;
+    }
+    let open = *bytes.get(offset)?;
+    if !open.is_ascii() || open.is_ascii_alphanumeric() {
+        return None;
+    }
+    // A bare percent followed by whitespace can also be the modulo operator.
+    if !typed && open.is_ascii_whitespace() {
+        let prefix = prefix.trim_end();
+        if !prefix.is_empty() && !prefix.ends_with(['=', '(', '[', '{', ',', ';']) {
+            return None;
+        }
+    }
+    let close = match open {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b'<' => b'>',
+        _ => open,
+    };
+    Some((
+        PercentLiteral {
+            open,
+            close,
+            depth: 1,
+        },
+        offset + 1,
+    ))
+}
+
+// Lex the subset used by formula declarations and retain original byte offsets for edits.
+// Carry literal state across lines so their contents cannot supply declarations.
 fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     let mut result = Vec::new();
     let mut quote = None;
+    let mut percent: Option<PercentLiteral> = None;
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
-    for (index, (start, line)) in lines(source).enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for (index, (start, raw_line)) in lines(source).enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
             let candidate = if heredoc.indented { line.trim_start_matches([' ', '\t']) } else { line };
             if candidate == heredoc.tag {
@@ -401,17 +445,31 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             }
             continue;
         }
-        if quote.is_none() && marker == Some("=begin") {
+        let continued_string = quote.is_some() || percent.is_some();
+        if !continued_string && marker == Some("=begin") {
             block_comment = true;
             continue;
         }
-        let continued_string = quote.is_some();
         let mut end = line.len();
-        let bytes = line.as_bytes();
+        let line_end = start + raw_line.len();
+        let next_line = line_end + usize::from(line_end < source.len());
+        let bytes = &source.as_bytes()[start..next_line];
         let mut i = 0;
         while i < bytes.len() {
             let byte = bytes[i];
-            if let Some(delimiter) = quote {
+            if let Some(literal) = &mut percent {
+                if byte == literal.close {
+                    literal.depth -= 1;
+                    if literal.depth == 0 {
+                        percent = None;
+                    }
+                } else if byte == b'\\' {
+                    i += 2;
+                    continue;
+                } else if byte == literal.open {
+                    literal.depth += 1;
+                }
+            } else if let Some(delimiter) = quote {
                 if byte == delimiter {
                     quote = None;
                 } else if byte == b'\\' {
@@ -421,6 +479,15 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             } else {
                 match byte {
                     b'\'' | b'"' => quote = Some(byte),
+                    b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b'(' | b',' | b'=' | b'[' | b'{' | b';') =>
+                    {
+                        if let Some((literal, consumed)) = percent_opener(&bytes[i..], &line[..i]) {
+                            percent = Some(literal);
+                            i += consumed;
+                            continue;
+                        }
+                    }
                     b'#' => {
                         end = i;
                         break;
@@ -448,6 +515,9 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     }
     if quote.is_some() {
         return Err("unterminated Ruby string".to_string());
+    }
+    if percent.is_some() {
+        return Err("unterminated Ruby percent literal".to_string());
     }
     if block_comment {
         return Err("unterminated Ruby block comment".to_string());
@@ -1523,7 +1593,7 @@ mod tests {
     }
 
     #[test]
-    fn ruby_caveats_strings_and_heredocs_do_not_supply_declarations() {
+    fn ruby_caveats_literals_do_not_supply_declarations() {
         let samples = [
             "    <<~EOS\n      version \"9.9.9\"\n      url \"ignored\"\n    EOS\n",
             "    <<CAVEATS\nversion \"1.5.5\"\n  CAVEATS\nversion \"9.9.9\"\nCAVEATS\n",
@@ -1534,6 +1604,19 @@ mod tests {
             "    \"multiline\nversion '9.9.9'\n<<EOF\n    \"\n",
             "    [<<ONE, <<~TWO]\nversion \"9.9.9\"\nONE\n      version \"8.8.8\"\n    TWO\n",
             "=begin\nversion \"9.9.9\"\n<<MISSING\n=end\n",
+            "    %q(\nversion \"0.0.0\"\nurl \"ignored\"\nsha256 \"ignored\"\n)\n",
+            "    %Q(hello (world)\nversion \"9.9.9\"\n)\n",
+            "    %q(escaped \\)\nversion \"9.9.9\"\n)\n",
+            "    %W|escaped \\|\nversion \"9.9.9\"\n|\n",
+            "    %{\nversion \"9.9.9\"\n}\n",
+            "    %w<\nversion \"9.9.9\"\n>\n",
+            "    %s(\nversion \"9.9.9\"\n)\n",
+            "    %i[\nversion \"9.9.9\"\n]\n",
+            "    %I[\nversion \"9.9.9\"\n]\n",
+            "    %r/\nversion \"9.9.9\"\n/\n",
+            "    %x(\nversion \"9.9.9\"\n)\n",
+            "    %q\nversion \"9.9.9\"\n",
+            "    5 % 2\n",
         ];
         for caveats in samples {
             let dir = Dir::new("caveats");
@@ -1549,6 +1632,38 @@ mod tests {
                 insert(formula("1.5.6", &two('c', 'd')))
             );
         }
+    }
+
+    #[test]
+    fn ruby_percent_caveat_does_not_supply_a_missing_version() {
+        let dir = Dir::new("inferred-percent");
+        let original = formula("1.5.5", &two('a', 'b')).replace(
+            "  version \"1.5.5\"",
+            "  def caveats\n    %q{\nversion \"0.0.0\"\n}\n  end",
+        );
+        assert_eq!(formula_version_span(&original).unwrap(), None);
+        assert_eq!(
+            is_newer(&original, "1.5.6").unwrap_err(),
+            "expected exactly one explicit formula version"
+        );
+        let path = dir.write(&original);
+        update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap();
+        let expected = original.replace(&hex('a'), &hex('c')).replace(&hex('b'), &hex('d'));
+        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn unterminated_percent_literals_reject_version_checks_and_updates() {
+        let dir = Dir::new("unterminated-percent");
+        let original = format!("{}\n%r/unterminated", formula("1.5.5", &two('a', 'b')));
+        let path = dir.write(&original);
+        let expected = "unterminated Ruby percent literal";
+        assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
+        assert_eq!(
+            update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
@@ -1618,7 +1733,7 @@ mod tests {
 
     #[test]
     fn waiting_update_checks_the_version_after_the_lock_is_released() {
-        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::sync::mpsc;
         use std::time::Duration;
 
         let dir = Dir::new("locked");
@@ -1627,23 +1742,18 @@ mod tests {
         let lock = handle.lock().unwrap();
         let root = dir.0.clone();
         let worker_path = path.clone();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel();
+        let (contended_tx, contended_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            finished_tx.send(update(&root, &worker_path, &exact_two('c', 'd'), Some("1.5.6"))).unwrap();
+            crate::confined::LOCK_CONTENDED.with(|hook| hook.set(Some(contended_tx)));
+            update(&root, &worker_path, &exact_two('c', 'd'), Some("1.5.6"))
         });
-        started_rx.recv().unwrap();
-        let before_rename = finished_rx.recv_timeout(Duration::from_millis(100));
+        // The deadline only bounds a broken test. The failed lock attempt orders the update.
+        contended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let latest = formula("1.5.7", &two('e', 'f'));
         handle.replace_locked(&handle.open().unwrap(), &latest, &handle.temporary_name()).unwrap();
-        let before_unlock = finished_rx.recv_timeout(Duration::from_millis(100));
         drop(lock);
-        worker.join().unwrap();
-        assert_eq!(before_rename, Err(RecvTimeoutError::Timeout));
-        assert_eq!(before_unlock, Err(RecvTimeoutError::Timeout));
         assert_eq!(
-            finished_rx.recv().unwrap().unwrap_err(),
+            worker.join().unwrap().unwrap_err(),
             "release version must be newer than the formula"
         );
         assert_eq!(fs::read_to_string(path).unwrap(), latest);

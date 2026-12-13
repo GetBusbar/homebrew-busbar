@@ -72,13 +72,25 @@ function uncomment(s,    i,c,n) {
     }
     return s
 }
-function unanchor(s) {
-    sub(/^&[^[:space:]]+([[:space:]]+|$)/, "", s)
+# Remove node properties before interpreting the underlying key or value.
+function properties(s,    n) {
+    tagged = 0
+    while (s ~ /^[!&]/) {
+        if (s ~ /^!</ && (n = index(s, ">"))) {
+            tagged = 1
+            s = trim(substr(s,n+1))
+        } else {
+            if (s ~ /^!/) tagged = 1
+            sub(/^[!&][^[:space:]]*/, "", s)
+            s = trim(s)
+        }
+    }
     return s
 }
 function tag_item(s,    value) {
-    s = unanchor(trim(s))
-    if (s ~ /^[*!>|]/ || s == "") fail("expected a literal runner tag")
+    s = properties(trim(s))
+    if (tagged) fail("explicit YAML tags are not allowed on runner tags")
+    else if (s ~ /^[*>|]/ || s == "") fail("expected a literal runner tag")
     else {
         value = scalar(s)
         if (substr(value,1,1) == sq || substr(value,1,1) == dq)
@@ -96,18 +108,27 @@ function delimiter(s, choices,    i,c,n) {
         } else if (substr(s,i,2) == "${") {
             n = index(substr(s,i+2), "}")
             if (n) i += n+1
+        } else if (substr(s,i,2) == "!<") {
+            n = index(substr(s,i+2), ">")
+            if (n) i += n+1
         } else if (index(choices,c)) return i
     }
     return 0
 }
-function mapping(s, indent, in_flow,    n,key,value,first) {
+function mapping(s, indent, in_flow,    n,key,value,first,key_tagged) {
+    s = properties(s)
+    key_tagged = tagged
     n = delimiter(s, ":")
     if (!n) return
     first = substr(s,1,1)
     if (!(in_flow && (first == sq || first == dq)) &&
         substr(s,n+1,1) !~ /^([[:space:]]|$|\[|\{)/) return
     key = scalar(substr(s,1,n-1))
-    value = unanchor(trim(substr(s,n+1)))
+    value = properties(trim(substr(s,n+1)))
+    if ((key == "timeout" || key == "tags") && (key_tagged || tagged)) {
+        fail("explicit YAML tags are not allowed on " key)
+        return
+    }
     if (key == "timeout") {
         if (value == "" && !in_flow) timeout_indent = indent
         else timeout(scalar(value))
@@ -186,7 +207,9 @@ BEGIN {
     }
     if (timeout_indent >= 0) {
         if (indent > timeout_indent) {
-            timeout(scalar(unanchor(s)))
+            value = properties(s)
+            if (tagged) fail("explicit YAML tags are not allowed on timeout")
+            else timeout(scalar(value))
             timeout_indent = -1
             next
         }
@@ -198,10 +221,14 @@ BEGIN {
         block_tags = 1
         next
     }
-    if (tag_indent >= 0 && indent > tag_indent && substr(unanchor(s),1,1) == "[") {
-        tag_indent = -1
-        flow_tags(substr(unanchor(s),2))
-        next
+    if (tag_indent >= 0 && indent > tag_indent) {
+        value = properties(s)
+        if (tagged) fail("explicit YAML tags are not allowed on tags")
+        if (substr(value,1,1) == "[") {
+            tag_indent = -1
+            flow_tags(substr(value,2))
+            next
+        }
     }
     if (tag_indent >= 0 && !block_tags) fail("tags must be a flow list or block list")
     tag_indent = -1

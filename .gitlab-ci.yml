@@ -37,7 +37,8 @@ formula-checks:
     - sh scripts/ci/test_check_formulae.sh
 
 # Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
-# A merge request runs them only when the crate or this file changes (a formula bump does not); branch pipelines always.
+# Merge requests run ci-checks when tap formulae, the crate, CI scripts, or .gitlab-ci.yml change.
+# Branch pipelines always run ci-checks.
 ci-checks:
   extends: .native-check
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
