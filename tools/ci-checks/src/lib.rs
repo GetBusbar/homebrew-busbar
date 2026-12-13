@@ -125,9 +125,31 @@ fn version_value(line: &str) -> Option<(usize, usize)> {
 
 fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    for CodeLine { start, line, .. } in ruby_lines(source)? {
-        if let Some((from, to)) = version_value(line) {
-            spans.push((start + from, start + to));
+    let mut depth = 0usize;
+    let mut formula_body = None;
+    for CodeLine {
+        start,
+        line,
+        code,
+        brace_depth,
+        ..
+    } in ruby_lines(source)?
+    {
+        if formula_body == Some((depth, brace_depth)) {
+            if let Some((from, to)) = version_value(line) {
+                spans.push((start + from, start + to));
+            }
+        }
+        if code == "end" {
+            if formula_body == Some((depth, brace_depth)) {
+                formula_body = None;
+            }
+            depth = depth.saturating_sub(1);
+        } else if classify_block_opener(code).is_some() {
+            depth += 1;
+            if formula_body.is_none() && is_formula_class(code) {
+                formula_body = Some((depth, brace_depth));
+            }
         }
     }
     match spans.len() {
@@ -135,6 +157,12 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
         1 => Ok(Some(spans[0])),
         _ => Err("expected exactly one explicit formula version".to_string()),
     }
+}
+
+fn is_formula_class(code: &str) -> bool {
+    code.strip_prefix("class ")
+        .and_then(|declaration| declaration.split_once('<'))
+        .is_some_and(|(_, superclass)| matches!(superclass.trim(), "Formula" | "::Formula"))
 }
 
 fn newer_version_span(source: &str, version: &str) -> Result<Option<(usize, usize)>> {
@@ -380,6 +408,7 @@ struct CodeLine<'a> {
     start: usize,
     line: &'a str,
     code: &'a str,
+    brace_depth: usize,
 }
 
 struct Heredoc<'a> {
@@ -466,11 +495,22 @@ fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
     if before.ends_with([')', ']', '}', '\'', '"', '`']) {
         return false;
     }
-    let token = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+    let token = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '?')))
+        .next()
+        .unwrap_or("");
+    // Numeric literals (including the final component of a float), sigiled
+    // variables and character literals are operands in this position.
+    if token.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || token.starts_with(['@', '$'])
+        || token.strip_prefix('?').is_some_and(|value| value.chars().count() == 1)
+    {
+        return false;
+    }
     if matches!(
         token,
-        Some("match" | "assert_match" | "sub" | "gsub" | "if" | "unless" | "when"
-            | "return" | "and" | "or" | "not")
+        "match" | "assert_match" | "sub" | "gsub" | "if" | "unless" | "when"
+            | "return" | "and" | "or" | "not"
     ) {
         return true;
     }
@@ -488,6 +528,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     let mut regex_class = None;
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
+    let mut brace_depth = 0usize;
     for (index, (start, raw_line)) in lines(source).enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
@@ -510,6 +551,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             continue;
         }
         let mut end = line.len();
+        let line_brace_depth = brace_depth;
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
@@ -554,6 +596,8 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             } else {
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth = brace_depth.saturating_sub(1),
                     b'/' if regex_opener(&line[..i], &bytes[i + 1..]) => {
                         regex_class = Some(false);
                     }
@@ -585,7 +629,13 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             i += 1;
         }
         if !continued_literal {
-            result.push(CodeLine { index, start, line, code: line[..end].trim() });
+            result.push(CodeLine {
+                index,
+                start,
+                line,
+                code: line[..end].trim(),
+                brace_depth: line_brace_depth,
+            });
         }
     }
     if let Some(heredoc) = heredocs.front() {
@@ -631,9 +681,10 @@ fn classify_block_opener(code: &str) -> Option<BlockFrame> {
             arch: Some(TargetArch::X86_64),
         });
     }
-    let starts_keyword = ["class ", "module ", "def ", "if ", "unless ", "case "]
-        .iter()
-        .any(|kw| code.starts_with(kw));
+    let starts_keyword = matches!(
+        code.split_ascii_whitespace().next(),
+        Some("class" | "module" | "def" | "if" | "unless" | "case" | "begin" | "while" | "until" | "for")
+    );
     let ends_do = code.ends_with(" do") || (code.contains(" do |") && code.ends_with('|'));
     if starts_keyword || ends_do {
         return Some(BlockFrame {
@@ -944,7 +995,7 @@ fn update_with_temp(
     let temporary = match temporary {
         Some(name) => name,
         None => {
-            generated = formula.temporary_name();
+            generated = Confined::temporary_name();
             &generated
         }
     };
@@ -1119,7 +1170,9 @@ mod tests {
             fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n != "busbar.rb" && n != ".busbar.rb.set-shas.lock")
+                .filter(|n| {
+                    n != "busbar.rb" && !(n.starts_with(".set-shas-") && n.ends_with(".lock"))
+                })
                 .collect()
         }
     }
@@ -1175,9 +1228,9 @@ mod tests {
             is_newer(none, "1.0.0").unwrap_err(),
             "expected exactly one explicit formula version"
         );
-        let two_versions = "  version \"1.0.0\"\n  version \"1.0.1\"\n";
+        let two_versions = "class X < Formula\n  version \"1.0.0\"\n  version \"1.0.1\"\nend\n";
         assert!(is_newer(two_versions, "2.0.0").is_err());
-        let odd = "  version \"head\"\n";
+        let odd = "class X < Formula\n  version \"head\"\nend\n";
         assert_eq!(
             is_newer(odd, "1.0.0").unwrap_err(),
             "formula version 'head' is not MAJOR.MINOR.PATCH"
@@ -1764,12 +1817,64 @@ mod tests {
     }
 
     #[test]
+    fn only_the_formula_body_supplies_the_release_version() {
+        let dir = Dir::new("nested-version");
+        let insert = |source: String| {
+            let nested = r#"  resource "example" do
+    version "9.9.9"
+  end
+  def caveats
+    version "9.9.9"
+  end
+  test do
+    version "9.9.9"
+  end
+  livecheck do
+    version "9.9.9"
+  end
+  service do
+    version "9.9.9"
+  end
+  resource("other") {
+    version "9.9.9"
+  }
+"#;
+            let source = source.replace("  on_linux do", &format!("{nested}  on_linux do"));
+            format!("{source}version \"8.8.8\"\n")
+        };
+        let original = insert(formula("1.5.5", &two('a', 'b')));
+        assert_eq!(
+            formula_version_span(&original.replace("  version \"1.5.5\"\n", "")).unwrap(),
+            None
+        );
+        let path = dir.write(&original);
+        let file = path.to_str().unwrap();
+        assert_eq!(
+            run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
+            "newer\n"
+        );
+        update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            insert(formula("1.5.5", &two('c', 'd')))
+        );
+        update(&dir.0, &path, &exact_two('e', 'f'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            insert(formula("1.5.6", &two('e', 'f')))
+        );
+    }
+
+    #[test]
     fn ruby_regex_literals_and_division_allow_version_checks_and_updates() {
         let test_bodies = [
             "    assert_match(/can't connect/, output)\n",
             "    pattern = /can't\nversion \"9.9.9\"\n/\n",
             "    n = 10 / 2\n    n /= 2\n    n = n/2\n    n = (n) /2\n",
+            "    n = 10 /2\n    x = 1.5 /2\n    x = 0x10 /2\n    x = 0o10 /2\n    x = 0b10 /2\n    x = 1_000 /2\n",
+            "    x = @ivar /2\n    x = @@cvar /2\n    x = $gvar /2\n    x = ?a /2\n",
             "    assert_match /[a/b]\\/can't\\.connect/im, output\n",
+            "    foo /bar/\n",
         ];
         for body in test_bodies {
             let dir = Dir::new("ruby-slash");
@@ -1908,6 +2013,15 @@ mod tests {
     }
 
     #[test]
+    fn updates_formula_with_a_255_byte_basename() {
+        let dir = Dir::new("long-basename");
+        let name = format!("{}.rb", "a".repeat(252));
+        let path = dir.write_named(&name, &formula("1.0.0", &two('a', 'b')));
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.1")).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), formula("1.0.1", &two('c', 'd')));
+    }
+
+    #[test]
     fn waiting_update_checks_the_version_after_the_lock_is_released() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -1926,7 +2040,7 @@ mod tests {
         // The deadline only bounds a broken test. The failed lock attempt orders the update.
         contended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let latest = formula("1.5.7", &two('e', 'f'));
-        handle.replace_locked(&handle.open().unwrap(), &latest, &handle.temporary_name()).unwrap();
+        handle.replace_locked(&handle.open().unwrap(), &latest, &Confined::temporary_name()).unwrap();
         drop(lock);
         assert_eq!(
             worker.join().unwrap().unwrap_err(),
