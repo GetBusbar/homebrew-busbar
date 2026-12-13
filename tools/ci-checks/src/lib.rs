@@ -391,7 +391,7 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
     let rest = input.strip_prefix("<<")?;
     let indented = rest.starts_with(['-', '~']);
     let rest = if indented { &rest[1..] } else { rest };
-    let (tag, tail) = if rest.starts_with(['\'', '"']) {
+    let (tag, tail) = if rest.starts_with(['\'', '"', '`']) {
         let quote = rest.as_bytes()[0] as char;
         let (tag, tail) = rest[1..].split_once(quote)?;
         (tag, tail)
@@ -423,7 +423,8 @@ fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)>
         offset += 1;
     }
     let open = *bytes.get(offset)?;
-    if !open.is_ascii() || open.is_ascii_alphanumeric() {
+    // Bare %= is modulo assignment. An explicit literal type may use =.
+    if !open.is_ascii() || open.is_ascii_alphanumeric() || (!typed && open == b'=') {
         return None;
     }
     // A bare percent followed by whitespace can also be the modulo operator.
@@ -507,7 +508,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                 }
             } else {
                 match byte {
-                    b'\'' | b'"' => quote = Some(byte),
+                    b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
                         || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]) =>
                     {
@@ -1498,23 +1499,17 @@ mod tests {
     fn cli_refuses_parent_components() {
         let dir = Dir::new("dotdot");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
-        let sneaky = dir
-            .0
-            .join("..")
-            .join(dir.0.file_name().unwrap())
-            .join("busbar.rb");
-        assert!(sneaky.exists());
-        let file = sneaky.to_str().unwrap();
+        fs::create_dir(dir.0.join("sub")).unwrap();
+        let file = "sub/../busbar.rb";
+        assert!(dir.0.join(file).is_file());
         let p1 = pair(MAC_ARM, 'c');
         let p2 = pair(LINUX_INTEL, 'd');
-        assert!(matches!(
-            run(&args(&[file, "--check-version", "1.0.1"])),
-            Err(Failure::Error(_))
-        ));
-        assert!(matches!(
-            run(&args(&[file, &p1, &p2])),
-            Err(Failure::Error(_))
-        ));
+        for arguments in [[file, "--check-version", "1.0.1"], [file, &p1, &p2]] {
+            assert!(matches!(
+                run_in(&dir.0, &args(&arguments)),
+                Err(Failure::Error(message)) if message.contains("must not contain '..'")
+            ));
+        }
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             formula("1.0.0", &two('a', 'b'))
@@ -1543,7 +1538,11 @@ mod tests {
         let ok = inside.write(&formula("1.0.0", &two('a', 'b')));
         assert!(confine(&inside.0, Path::new("busbar.rb")).is_ok());
         assert!(confine(&inside.0, &ok).is_ok());
-        assert!(confine(&inside.0, Path::new("sub/../busbar.rb")).is_err());
+        fs::create_dir(inside.0.join("sub")).unwrap();
+        assert!(matches!(
+            confine(&inside.0, Path::new("sub/../busbar.rb")),
+            Err(message) if message.contains("must not contain '..'")
+        ));
 
         // --checksums file is also confined to root.
         let outside_sums = outside.write_named(
@@ -1689,6 +1688,9 @@ mod tests {
             "    %x(\nversion \"9.9.9\"\n)\n",
             "    %q\nversion \"9.9.9\"\n",
             "    5 % 2\n",
+            "    n = 10\n    n %= 3\n    n % 2\n",
+            "    %q=\nversion \"9.9.9\"\n=\n",
+            "    `printf '\\`'\nversion \"9.9.9\"\n    `\n",
         ];
         for caveats in samples {
             let dir = Dir::new("caveats");
@@ -1711,21 +1713,27 @@ mod tests {
     }
 
     #[test]
-    fn ruby_percent_caveat_does_not_supply_a_missing_version() {
-        let dir = Dir::new("inferred-percent");
-        let original = formula("1.5.5", &two('a', 'b')).replace(
-            "  version \"1.5.5\"",
-            "  def caveats\n    %q{\nversion \"0.0.0\"\n}\n  end",
-        );
-        assert_eq!(formula_version_span(&original).unwrap(), None);
-        assert_eq!(
-            is_newer(&original, "1.5.6").unwrap_err(),
-            "expected exactly one explicit formula version"
-        );
-        let path = dir.write(&original);
-        update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap();
-        let expected = original.replace(&hex('a'), &hex('c')).replace(&hex('b'), &hex('d'));
-        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+    fn ruby_literal_caveats_do_not_supply_a_missing_version() {
+        let caveats = [
+            "    %q{\nversion \"0.0.0\"\n}\n",
+            "    `printf '\\`'\nversion \"9.9.9\"\n    `\n",
+        ];
+        for literal in caveats {
+            let dir = Dir::new("inferred-version");
+            let original = formula("1.5.5", &two('a', 'b')).replace(
+                "  version \"1.5.5\"",
+                &format!("  def caveats\n{literal}  end"),
+            );
+            assert_eq!(formula_version_span(&original).unwrap(), None);
+            assert_eq!(
+                is_newer(&original, "1.5.6").unwrap_err(),
+                "expected exactly one explicit formula version"
+            );
+            let path = dir.write(&original);
+            update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap();
+            let expected = original.replace(&hex('a'), &hex('c')).replace(&hex('b'), &hex('d'));
+            assert_eq!(fs::read_to_string(path).unwrap(), expected);
+        }
     }
 
     #[test]
