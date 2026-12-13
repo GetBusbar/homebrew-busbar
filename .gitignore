@@ -1,6 +1,7 @@
 .DS_Store
 __pycache__/
 Formula/.*.tmp
+Formula/.*.set-shas.lock
 
 /tools/ci-checks/target
 /.cargo-home
