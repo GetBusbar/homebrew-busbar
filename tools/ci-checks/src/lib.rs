@@ -17,6 +17,9 @@ use confined::{MAX_CHECKSUM_BYTES, MAX_FORMULA_BYTES};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+const MAX_VERSION_BYTES: usize = 128;
+const MAX_ASSET_NAME_BYTES: usize = 256;
+
 pub const USAGE: &str = "usage: set-shas FORMULA --checksums FILE [--version VERSION]\n       \
 set-shas FORMULA ASSET=SHA256 [ASSET=SHA256 ...] [--version VERSION]\n       \
 set-shas FORMULA --check-version VERSION\n\n\
@@ -76,6 +79,9 @@ fn is_component(part: &str) -> bool {
 
 /// The three components of a stable `MAJOR.MINOR.PATCH` version.
 pub fn version_tuple(value: &str) -> Result<Vec<&str>> {
+    if value.len() > MAX_VERSION_BYTES {
+        return Err(format!("version exceeds {MAX_VERSION_BYTES} bytes"));
+    }
     let parts: Vec<&str> = value.split('.').collect();
     if parts.len() == 3 && parts.iter().all(|p| is_component(p)) {
         Ok(parts)
@@ -159,6 +165,11 @@ fn is_sha256(value: &str) -> bool {
 }
 
 fn validate_asset_name(asset: &str) -> Result<()> {
+    if asset.len() > MAX_ASSET_NAME_BYTES {
+        return Err(format!(
+            "archive filename exceeds {MAX_ASSET_NAME_BYTES} bytes"
+        ));
+    }
     if asset.is_empty()
         || asset == "."
         || asset == ".."
@@ -325,14 +336,32 @@ fn url_line(line: &str) -> Option<Option<&str>> {
 }
 
 fn asset_from_url(raw_url: &str, target_version: Option<&str>) -> Result<String> {
+    const VERSION_PLACEHOLDER: &str = "#{version}";
     let (_, tail) = raw_url
         .rsplit_once('/')
         .ok_or_else(|| format!("url '{}' has no archive filename", raw_url))?;
-    let resolved = if tail.contains("#{version}") {
+    let count = tail.matches(VERSION_PLACEHOLDER).count();
+    let resolved = if count > 0 {
         let ver = target_version
             .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
-        tail.replace("#{version}", ver)
+        version_tuple(ver)?;
+        // Matched placeholders never overlap, so removing their bytes cannot underflow.
+        let literal_len = tail.len() - count * VERSION_PLACEHOLDER.len();
+        let expanded_len = count
+            .checked_mul(ver.len())
+            .and_then(|replacement_len| literal_len.checked_add(replacement_len));
+        if !expanded_len.is_some_and(|len| len <= MAX_ASSET_NAME_BYTES) {
+            return Err(format!(
+                "expanded archive filename exceeds {MAX_ASSET_NAME_BYTES} bytes"
+            ));
+        }
+        tail.replace(VERSION_PLACEHOLDER, ver)
     } else {
+        if tail.len() > MAX_ASSET_NAME_BYTES {
+            return Err(format!(
+                "archive filename exceeds {MAX_ASSET_NAME_BYTES} bytes"
+            ));
+        }
         tail.to_string()
     };
     if resolved.contains("#{") {
@@ -480,7 +509,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                 match byte {
                     b'\'' | b'"' => quote = Some(byte),
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
-                        || matches!(bytes[i - 1], b'(' | b',' | b'=' | b'[' | b'{' | b';') =>
+                        || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]) =>
                     {
                         if let Some((literal, consumed)) = percent_opener(&bytes[i..], &line[..i]) {
                             percent = Some(literal);
@@ -577,7 +606,6 @@ fn depends_on_arch(code: &str) -> Option<TargetArch> {
 
 fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetArch>) -> Result<()> {
     let lower = asset.to_ascii_lowercase();
-    let dash_dot: Vec<&str> = lower.split(['-', '.']).collect();
     let all_tokens: Vec<&str> = lower.split(['-', '.', '_']).collect();
 
     let is_macos = all_tokens
@@ -585,9 +613,13 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
         .any(|t| matches!(*t, "darwin" | "macos" | "osx"));
     let is_linux = all_tokens.iter().any(|t| *t == "linux");
     let is_arm64 = all_tokens.iter().any(|t| matches!(*t, "aarch64" | "arm64"));
-    let is_x86_64 = dash_dot.iter().any(|t| matches!(*t, "x86_64" | "amd64"))
-        || all_tokens.iter().any(|t| *t == "amd64")
-        || lower.contains("x86_64");
+    let separator = |byte| matches!(byte, b'.' | b'_' | b'-');
+    let is_x86_64 = all_tokens.contains(&"amd64")
+        || lower.match_indices("x86_64").any(|(start, token)| {
+            let end = start + token.len();
+            (start == 0 || separator(lower.as_bytes()[start - 1]))
+                && (end == lower.len() || separator(lower.as_bytes()[end]))
+        });
 
     if is_macos && is_linux {
         return Err(format!(
@@ -1275,6 +1307,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_archive_name_amplification_before_expansion() {
+        let version = format!("1.2.{}", "3".repeat(MAX_VERSION_BYTES - 4));
+        assert!(version_tuple(&version).is_ok());
+        assert!(version_tuple(&format!("{version}3")).is_err());
+        let url = format!("#{{BASE}}/{}.tar.gz", "#{version}".repeat(32));
+        assert_eq!(
+            asset_from_url(&url, Some(&version)).unwrap_err(),
+            format!("expanded archive filename exceeds {MAX_ASSET_NAME_BYTES} bytes")
+        );
+        assert!(asset_from_url(&url, Some("1.2.3")).is_ok());
+    }
+
+    #[test]
+    fn intel_archive_requires_delimiters_around_x86_64() {
+        let source = formula("1.0.0", &two('a', 'b'));
+        let archive = "busbar-linux-fooX86_64.tar.gz";
+        assert_eq!(
+            verify_formula(&source.replace(LINUX_INTEL, archive)).unwrap_err(),
+            format!("archive '{archive}' does not match enclosing x86_64 block")
+        );
+        let archive = "busbar-linux_foo_X86_64.tar.gz";
+        assert!(verify_formula(&source.replace(LINUX_INTEL, archive)).is_ok());
+    }
+
+    #[test]
     fn updates_version_and_checksums_together() {
         let dir = Dir::new("version");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
@@ -1283,6 +1340,20 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             formula("1.0.1", &two('c', 'd'))
         );
+        assert!(dir.leftovers().is_empty());
+    }
+
+    #[test]
+    fn rejects_update_that_grows_formula_past_the_read_limit() {
+        let dir = Dir::new("oversized-update");
+        let mut original = formula("1.0.0", &two('a', 'b'));
+        original.push('#');
+        original.push_str(&" ".repeat(MAX_FORMULA_BYTES as usize - original.len()));
+        let path = dir.write(&original);
+
+        let error = update(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.10")).unwrap_err();
+        assert!(error.ends_with(&format!("updated formula exceeds {MAX_FORMULA_BYTES} bytes")));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
     }
 
@@ -1605,6 +1676,7 @@ mod tests {
             "    [<<ONE, <<~TWO]\nversion \"9.9.9\"\nONE\n      version \"8.8.8\"\n    TWO\n",
             "=begin\nversion \"9.9.9\"\n<<MISSING\n=end\n",
             "    %q(\nversion \"0.0.0\"\nurl \"ignored\"\nsha256 \"ignored\"\n)\n",
+            "    \"prefix\"+%q(\nversion \"0.0.0\"\n)\n",
             "    %Q(hello (world)\nversion \"9.9.9\"\n)\n",
             "    %q(escaped \\)\nversion \"9.9.9\"\n)\n",
             "    %W|escaped \\|\nversion \"9.9.9\"\n|\n",
@@ -1625,7 +1697,11 @@ mod tests {
             };
             let original = insert(formula("1.5.5", &two('a', 'b')));
             let path = dir.write(&original);
-            assert!(is_newer(&original, "1.5.6").unwrap());
+            let file = path.to_str().unwrap();
+            assert_eq!(
+                run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
+                "newer\n"
+            );
             update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
             assert_eq!(
                 fs::read_to_string(path).unwrap(),

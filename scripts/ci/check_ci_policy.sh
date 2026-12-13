@@ -115,8 +115,14 @@ function delimiter(s, choices,    i,c,n) {
     }
     return 0
 }
-function mapping(s, indent, in_flow,    n,key,value,first,key_tagged) {
+function explicit_mapping(s) {
+    if (s !~ /^[?:]([[:space:]]|$)/) return 0
+    fail("explicit YAML mapping syntax is not allowed")
+    return 1
+}
+function mapping(s, indent, in_flow, in_variables,    n,key,value,first,key_tagged,policy) {
     s = properties(s)
+    if (explicit_mapping(s)) return
     key_tagged = tagged
     n = delimiter(s, ":")
     if (!n) return
@@ -125,14 +131,18 @@ function mapping(s, indent, in_flow,    n,key,value,first,key_tagged) {
         substr(s,n+1,1) !~ /^([[:space:]]|$|\[|\{)/) return
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
-    if ((key == "timeout" || key == "tags") && (key_tagged || tagged)) {
+    policy = !in_variables
+    in_variables = in_variables || key == "variables"
+    if (key == "variables" && value == "" && !in_flow && variables_indent < 0)
+        variables_indent = indent
+    if (policy && (key == "timeout" || key == "tags") && (key_tagged || tagged)) {
         fail("explicit YAML tags are not allowed on " key)
         return
     }
-    if (key == "timeout") {
+    if (policy && key == "timeout") {
         if (value == "" && !in_flow) timeout_indent = indent
         else timeout(scalar(value))
-    } else if (key == "tags") {
+    } else if (policy && key == "tags") {
         if (substr(value,1,1) == "[") {
             flow_tags(substr(value,2))
             if (in_flow && tag_flow) fail("incomplete flow tags")
@@ -144,8 +154,17 @@ function mapping(s, indent, in_flow,    n,key,value,first,key_tagged) {
     } else if (value ~ /^[|>][0-9+-]*$/ && !in_flow) {
         block_indent = indent
     } else if (substr(value,1,1) == "{") {
-        if (!flow_map(substr(value,2)) && !in_flow) map_buffer = substr(value,2) " "
+        if (!flow_map(substr(value,2), in_variables) && !in_flow) {
+            map_buffer = substr(value,2) " "
+            map_in_variables = in_variables
+        }
+    } else if (!in_flow && starts_quoted_scalar(value)) {
+        scalar_quote = substr(value,1,1)
     }
+}
+function starts_quoted_scalar(s,    first) {
+    first = substr(s,1,1)
+    return (first == sq || first == dq) && !quoted(s)
 }
 function flow_tags(s,    n,c,item) {
     tag_flow = 1
@@ -164,7 +183,7 @@ function flow_tags(s,    n,c,item) {
     return ""
 }
 # Split flow mappings at their own commas, keeping nested collections intact.
-function flow_map(s,    i,n,c,depth,start) {
+function flow_map(s, in_variables,    i,n,c,depth,start) {
     depth = 0
     start = 1
     for (i = 1; i <= length(s);) {
@@ -173,7 +192,7 @@ function flow_map(s,    i,n,c,depth,start) {
         i += n-1
         c = substr(s,i,1)
         if ((c == "," || c == "}") && depth == 0) {
-            mapping(trim(substr(s,start,i-start)), 0, 1)
+            mapping(trim(substr(s,start,i-start)), 0, 1, in_variables)
             if (c == "}") return 1
             start = i+1
         } else if (c == "[" || c == "{") depth++
@@ -185,9 +204,13 @@ function flow_map(s,    i,n,c,depth,start) {
 BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
-    tag_indent = timeout_indent = block_indent = -1
+    tag_indent = timeout_indent = block_indent = variables_indent = -1
 }
 {
+    if (scalar_quote != "") {
+        if (quoted(scalar_quote $0)) scalar_quote = ""
+        next
+    }
     match($0,/^ */)
     indent = RLENGTH
     s = trim(uncomment($0))
@@ -202,9 +225,11 @@ BEGIN {
     }
     if (map_buffer != "") {
         map_buffer = map_buffer " " s
-        if (flow_map(map_buffer)) map_buffer = ""
+        if (flow_map(map_buffer, map_in_variables)) map_buffer = ""
         next
     }
+    if (explicit_mapping(s)) next
+    if (indent <= variables_indent) variables_indent = -1
     if (timeout_indent >= 0) {
         if (indent > timeout_indent) {
             value = properties(s)
@@ -237,18 +262,27 @@ BEGIN {
         match(s,/^-[[:space:]]+/)
         indent += RLENGTH
         s = substr(s,RLENGTH+1)
+        if (explicit_mapping(s)) next
         if (s ~ /^[|>][0-9+-]*$/) {
             block_indent = dash_indent
             next
         }
+        if (starts_quoted_scalar(s)) {
+            scalar_quote = substr(s,1,1)
+            next
+        }
     }
     if (substr(s,1,1) == "{") {
-        if (!flow_map(substr(s,2))) map_buffer = substr(s,2) " "
-    } else mapping(s, indent, 0)
+        if (!flow_map(substr(s,2), variables_indent >= 0)) {
+            map_buffer = substr(s,2) " "
+            map_in_variables = variables_indent >= 0
+        }
+    } else mapping(s, indent, 0, variables_indent >= 0)
 }
 END {
     if (tag_flow) fail("unterminated flow tags")
     if (map_buffer != "") fail("unterminated flow mapping")
+    if (scalar_quote != "") fail("unterminated quoted scalar")
     if (tag_indent >= 0 && !block_tags) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")
     exit failed ? 1 : 0

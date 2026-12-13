@@ -172,6 +172,12 @@ impl Confined {
     }
 
     pub(crate) fn replace_locked(&self, input: &File, contents: &str, temporary: &CStr) -> Result<()> {
+        if contents.len() as u64 > MAX_FORMULA_BYTES {
+            return Err(format!(
+                "{}: updated formula exceeds {MAX_FORMULA_BYTES} bytes",
+                self.path.display()
+            ));
+        }
         let io = |e| self.error(e);
         let mode = input.metadata().map_err(io)?.permissions().mode() & 0o777;
         // A failed exclusive create leaves the pre-existing file alone.

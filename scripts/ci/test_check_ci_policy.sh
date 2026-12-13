@@ -32,6 +32,22 @@ reject timeout <<'YAML'
 job:
   timeout: 2h
 YAML
+reject 'explicit YAML mapping syntax is not allowed' <<'YAML'
+job:
+  ? timeout
+  : 30m
+YAML
+reject 'explicit YAML mapping syntax is not allowed' <<'YAML'
+job:
+  ? tags
+  : [native]
+YAML
+reject timeout <<'YAML'
+job:
+  variables:
+    timeout: "30s"
+  timeout: 2h
+YAML
 reject 'explicit YAML tags are not allowed on timeout' <<'YAML'
 job:
   !!str timeout: 30m
@@ -103,11 +119,20 @@ workflow:
         BUSBAR_POOL_SUFFIX: "-protected"
 native-job:
   timeout: '03h'
-  tags: &ordinary ["native${BUSBAR_POOL_SUFFIX}", nix${BUSBAR_POOL_SUFFIX}]
+  tags: &ordinary ["native${BUSBAR_POOL_SUFFIX}", "nix${BUSBAR_POOL_SUFFIX}"]
+  variables:
+    timeout: "30s"
+    tags: "native"
+    MULTILINE: "first line
+      ? scalar text
+      : scalar text"
   script:
     - |
       timeout: 2h
       tags: [native]
+      ? scalar text
+      : scalar text
+flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
 mirror:
   tags: [native-protected]
   timeout: 6h
