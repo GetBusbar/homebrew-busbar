@@ -9,6 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Result;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LOCK_CONTENDED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 const O_RDONLY: c_int = 0;
 const O_RDWR: c_int = 2;
 const O_WRONLY: c_int = 1;
@@ -148,6 +154,14 @@ impl Confined {
         // including callers that arrive after the formula has been replaced.
         let name = self.sibling_name(".set-shas.lock");
         let lock = self.open_regular(&name, O_RDWR | O_CREAT)?;
+        #[cfg(test)]
+        if let Some(notify) = LOCK_CONTENDED.with(|hook| hook.take()) {
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            notify.send(()).unwrap();
+        }
         lock.lock().map_err(|e| format!("{}: cannot lock formula: {e}", self.path.display()))?;
         Ok(lock)
     }

@@ -2,14 +2,12 @@
 set -eu
 repo=$(pwd)
 checker=$repo/scripts/ci/check_ci_policy.sh
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-ci-policy.XXXXXX")
-trap 'rm -rf "$tmp"' 0
-
 reject() {
     expected=$1
-    cat > "$tmp/ci.yml"
-    if sh "$checker" "$tmp/ci.yml" > "$tmp/log" 2>&1 || ! grep -Fq "$expected" "$tmp/log"; then
-        cat "$tmp/ci.yml" "$tmp/log" >&2
+    fixture=$(cat)
+    if output=$(printf '%s\n' "$fixture" | sh "$checker" /dev/stdin 2>&1) ||
+        ! printf '%s\n' "$output" | grep -Fq "$expected"; then
+        printf '%s\n%s\n' "$fixture" "$output" >&2
         exit 1
     fi
 }
@@ -33,6 +31,38 @@ YAML
 reject timeout <<'YAML'
 job:
   timeout: 2h
+YAML
+reject 'explicit YAML tags are not allowed on timeout' <<'YAML'
+job:
+  !!str timeout: 30m
+YAML
+reject 'unprotected runner class: native' <<'YAML'
+job:
+  &a tags: [native]
+YAML
+reject 'explicit YAML tags are not allowed on tags' <<'YAML'
+job:
+  !!str tags: ["native"]
+YAML
+reject 'explicit YAML tags are not allowed on timeout' <<'YAML'
+job: {&a !<tag:yaml.org,2002:str> "timeout":"30m"}
+YAML
+reject 'explicit YAML tags are not allowed on timeout' <<'YAML'
+job:
+  timeout: &duration !!str 3h
+YAML
+reject 'explicit YAML tags are not allowed on tags' <<'YAML'
+job:
+  tags: !!seq [native-protected]
+YAML
+reject 'explicit YAML tags are not allowed on runner tags' <<'YAML'
+job:
+  tags: [!!str native-protected]
+YAML
+reject 'explicit YAML tags are not allowed on runner tags' <<'YAML'
+job:
+  tags:
+    - &a !!str native-protected
 YAML
 reject 'unprotected runner class: native' <<'YAML'
 job:
@@ -63,7 +93,7 @@ job: {
 }
 YAML
 
-cat > "$tmp/ci.yml" <<'YAML'
+sh "$checker" /dev/stdin <<'YAML'
 default:
   timeout: "3 hours"
 workflow:
@@ -82,5 +112,4 @@ mirror:
   tags: [native-protected]
   timeout: 6h
 YAML
-sh "$checker" "$tmp/ci.yml"
 echo "check_ci_policy self-test OK"
