@@ -451,12 +451,41 @@ fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)>
     ))
 }
 
+fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
+    if tail.first() == Some(&b'=') {
+        return false;
+    }
+    let before = prefix.trim_end();
+    if before.is_empty()
+        || before.ends_with([
+            '(', ',', '=', '[', '{', ';', '~', '!', '?', ':', '+', '-', '*', '&', '|', '^', '<', '>',
+        ])
+    {
+        return true;
+    }
+    if before.ends_with([')', ']', '}', '\'', '"', '`']) {
+        return false;
+    }
+    let token = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+    if matches!(
+        token,
+        Some("match" | "assert_match" | "sub" | "gsub" | "if" | "unless" | "when"
+            | "return" | "and" | "or" | "not")
+    ) {
+        return true;
+    }
+    // In command arguments, whitespace before the slash and a tight body
+    // distinguish a regex from ordinary spaced division.
+    before.len() < prefix.len() && tail.first().is_some_and(|b| !b.is_ascii_whitespace())
+}
+
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
 // Carry literal state across lines so their contents cannot supply declarations.
 fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     let mut result = Vec::new();
     let mut quote = None;
     let mut percent: Option<PercentLiteral> = None;
+    let mut regex_class = None;
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
     for (index, (start, raw_line)) in lines(source).enumerate() {
@@ -475,8 +504,8 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             }
             continue;
         }
-        let continued_string = quote.is_some() || percent.is_some();
-        if !continued_string && marker == Some("=begin") {
+        let continued_literal = quote.is_some() || percent.is_some() || regex_class.is_some();
+        if !continued_literal && marker == Some("=begin") {
             block_comment = true;
             continue;
         }
@@ -487,7 +516,23 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
         let mut i = 0;
         while i < bytes.len() {
             let byte = bytes[i];
-            if let Some(literal) = &mut percent {
+            if let Some(in_class) = &mut regex_class {
+                match byte {
+                    b'\\' => {
+                        i += 2;
+                        continue;
+                    }
+                    b'[' => *in_class = true,
+                    b']' => *in_class = false,
+                    b'/' if !*in_class => {
+                        regex_class = None;
+                        while bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase) {
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(literal) = &mut percent {
                 if byte == literal.close {
                     literal.depth -= 1;
                     if literal.depth == 0 {
@@ -509,6 +554,9 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             } else {
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
+                    b'/' if regex_opener(&line[..i], &bytes[i + 1..]) => {
+                        regex_class = Some(false);
+                    }
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
                         || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]) =>
                     {
@@ -536,7 +584,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             }
             i += 1;
         }
-        if !continued_string {
+        if !continued_literal {
             result.push(CodeLine { index, start, line, code: line[..end].trim() });
         }
     }
@@ -548,6 +596,9 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     }
     if percent.is_some() {
         return Err("unterminated Ruby percent literal".to_string());
+    }
+    if regex_class.is_some() {
+        return Err("unterminated Ruby regex literal".to_string());
     }
     if block_comment {
         return Err("unterminated Ruby block comment".to_string());
@@ -1710,6 +1761,47 @@ mod tests {
                 insert(formula("1.5.6", &two('c', 'd')))
             );
         }
+    }
+
+    #[test]
+    fn ruby_regex_literals_and_division_allow_version_checks_and_updates() {
+        let test_bodies = [
+            "    assert_match(/can't connect/, output)\n",
+            "    pattern = /can't\nversion \"9.9.9\"\n/\n",
+            "    n = 10 / 2\n    n /= 2\n    n = n/2\n    n = (n) /2\n",
+            "    assert_match /[a/b]\\/can't\\.connect/im, output\n",
+        ];
+        for body in test_bodies {
+            let dir = Dir::new("ruby-slash");
+            let insert = |source: String| {
+                source.replace("  on_linux do", &format!("  test do\n{body}  end\n  on_linux do"))
+            };
+            let path = dir.write(&insert(formula("1.5.5", &two('a', 'b'))));
+            let file = path.to_str().unwrap();
+            assert_eq!(
+                run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
+                "newer\n"
+            );
+            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                insert(formula("1.5.6", &two('c', 'd')))
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_regex_rejects_version_checks_and_updates() {
+        let dir = Dir::new("unterminated-regex");
+        let original = format!("{}\n/unterminated[a/b]", formula("1.5.5", &two('a', 'b')));
+        let path = dir.write(&original);
+        let expected = "unterminated Ruby regex literal";
+        assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
+        assert_eq!(
+            update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
