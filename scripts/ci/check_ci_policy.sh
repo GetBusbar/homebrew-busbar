@@ -1,0 +1,229 @@
+#!/bin/sh
+# Check policy keys in the block mappings and flow collections used by GitLab CI.
+set -eu
+awk '
+function trim(s) {
+    sub(/^[[:space:]]+/, "", s)
+    sub(/[[:space:]]+$/, "", s)
+    return s
+}
+function fail(message) {
+    print FILENAME ":" FNR ": " message
+    failed = 1
+}
+function timeout(value,    hours) {
+    hours = value
+    sub(/[[:space:]]*(hours?|h)$/, "", hours)
+    if (value !~ /^[0-9]+[[:space:]]*(hours?|h)$/ || hours + 0 < 3)
+        fail("timeout must be written in hours and be at least 3h")
+}
+function tag(value) {
+    if (value ~ /^(native|nix|linux|x86)$/)
+        fail("unprotected runner class: " value)
+}
+# Read one quoted token, honoring YAML single-quote doubling and double-quote escapes.
+function quoted(s,    q,i,c,nextc,n,j,digits,num) {
+    q = substr(s, 1, 1)
+    token = ""
+    for (i = 2; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        nextc = substr(s, i+1, 1)
+        if (c == q) {
+            if (q != sq || nextc != sq) return i
+            i++
+        } else if (q == dq && c == "\\") {
+            i++
+            c = nextc
+            n = c == "x" ? 2 : c == "u" ? 4 : c == "U" ? 8 : 0
+            if (n) {
+                digits = tolower(substr(s,i+1,n))
+                if (length(digits) != n || digits ~ /[^0-9a-f]/) return 0
+                num = 0
+                for (j = 1; j <= n; j++)
+                    num = num * 16 + index("0123456789abcdef",substr(digits,j,1))-1
+                c = num > 0 && num < 128 ? sprintf("%c",num) : "?"
+                i += n
+            } else if (c != dq && c != "\\" && c != "/") {
+                c = "?"
+            }
+        }
+        token = token c
+    }
+    return 0
+}
+function scalar(s,    n) {
+    s = trim(s)
+    if (substr(s,1,1) == sq || substr(s,1,1) == dq) {
+        n = quoted(s)
+        if (n && n == length(s)) return token
+    }
+    return s
+}
+# Strip comments while preserving quoted hashes.
+function uncomment(s,    i,c,n) {
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s,i,1)
+        if ((c == sq || c == dq) && (i == 1 || substr(s,i-1,1) ~ /[[:space:][:punct:]]/)) {
+            n = quoted(substr(s,i))
+            if (n) i += n-1
+        } else if (c == "#" && (i == 1 || substr(s,i-1,1) ~ /[[:space:]]/)) {
+            return substr(s,1,i-1)
+        }
+    }
+    return s
+}
+function unanchor(s) {
+    sub(/^&[^[:space:]]+([[:space:]]+|$)/, "", s)
+    return s
+}
+function tag_item(s,    value) {
+    s = unanchor(trim(s))
+    if (s ~ /^[*!>|]/ || s == "") fail("expected a literal runner tag")
+    else {
+        value = scalar(s)
+        if (substr(value,1,1) == sq || substr(value,1,1) == dq)
+            fail("expected a complete quoted runner tag")
+        else tag(value)
+    }
+}
+# Find a flow delimiter outside quotes and shell variable interpolations.
+function delimiter(s, choices,    i,c,n) {
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s,i,1)
+        if (c == sq || c == dq) {
+            n = quoted(substr(s,i))
+            if (n) i += n-1
+        } else if (substr(s,i,2) == "${") {
+            n = index(substr(s,i+2), "}")
+            if (n) i += n+1
+        } else if (index(choices,c)) return i
+    }
+    return 0
+}
+function mapping(s, indent, in_flow,    n,key,value,first) {
+    n = delimiter(s, ":")
+    if (!n) return
+    first = substr(s,1,1)
+    if (!(in_flow && (first == sq || first == dq)) &&
+        substr(s,n+1,1) !~ /^([[:space:]]|$|\[|\{)/) return
+    key = scalar(substr(s,1,n-1))
+    value = unanchor(trim(substr(s,n+1)))
+    if (key == "timeout") {
+        if (value == "" && !in_flow) timeout_indent = indent
+        else timeout(scalar(value))
+    } else if (key == "tags") {
+        if (substr(value,1,1) == "[") {
+            flow_tags(substr(value,2))
+            if (in_flow && tag_flow) fail("incomplete flow tags")
+        } else if (value == "" && !in_flow) {
+            tag_indent = indent
+            block_tags = 0
+        }
+        else fail("tags must be a flow list or block list")
+    } else if (value ~ /^[|>][0-9+-]*$/ && !in_flow) {
+        block_indent = indent
+    } else if (substr(value,1,1) == "{") {
+        if (!flow_map(substr(value,2)) && !in_flow) map_buffer = substr(value,2) " "
+    }
+}
+function flow_tags(s,    n,c,item) {
+    tag_flow = 1
+    while ((n = delimiter(s, ",]"))) {
+        c = substr(s,n,1)
+        item = trim(tag_buffer " " substr(s,1,n-1))
+        tag_buffer = ""
+        if (item != "" || c == ",") tag_item(item)
+        s = substr(s,n+1)
+        if (c == "]") {
+            tag_flow = 0
+            return s
+        }
+    }
+    tag_buffer = trim(tag_buffer " " s)
+    return ""
+}
+# Split flow mappings at their own commas, keeping nested collections intact.
+function flow_map(s,    i,n,c,depth,start) {
+    depth = 0
+    start = 1
+    for (i = 1; i <= length(s);) {
+        n = delimiter(substr(s,i), "[{]},")
+        if (!n) break
+        i += n-1
+        c = substr(s,i,1)
+        if ((c == "," || c == "}") && depth == 0) {
+            mapping(trim(substr(s,start,i-start)), 0, 1)
+            if (c == "}") return 1
+            start = i+1
+        } else if (c == "[" || c == "{") depth++
+        else if (c == "]" || c == "}") depth--
+        i++
+    }
+    return 0
+}
+BEGIN {
+    sq = sprintf("%c",39)
+    dq = sprintf("%c",34)
+    tag_indent = timeout_indent = block_indent = -1
+}
+{
+    match($0,/^ */)
+    indent = RLENGTH
+    s = trim(uncomment($0))
+    if (s == "") next
+    if (block_indent >= 0) {
+        if (indent > block_indent) next
+        block_indent = -1
+    }
+    if (tag_flow) {
+        flow_tags(s)
+        next
+    }
+    if (map_buffer != "") {
+        map_buffer = map_buffer " " s
+        if (flow_map(map_buffer)) map_buffer = ""
+        next
+    }
+    if (timeout_indent >= 0) {
+        if (indent > timeout_indent) {
+            timeout(scalar(unanchor(s)))
+            timeout_indent = -1
+            next
+        }
+        fail("missing timeout value")
+        timeout_indent = -1
+    }
+    if (tag_indent >= 0 && indent >= tag_indent && s ~ /^-[[:space:]]/) {
+        tag_item(substr(s,2))
+        block_tags = 1
+        next
+    }
+    if (tag_indent >= 0 && indent > tag_indent && substr(unanchor(s),1,1) == "[") {
+        tag_indent = -1
+        flow_tags(substr(unanchor(s),2))
+        next
+    }
+    if (tag_indent >= 0 && !block_tags) fail("tags must be a flow list or block list")
+    tag_indent = -1
+    if (s ~ /^-[[:space:]]+/) {
+        dash_indent = indent
+        match(s,/^-[[:space:]]+/)
+        indent += RLENGTH
+        s = substr(s,RLENGTH+1)
+        if (s ~ /^[|>][0-9+-]*$/) {
+            block_indent = dash_indent
+            next
+        }
+    }
+    if (substr(s,1,1) == "{") {
+        if (!flow_map(substr(s,2))) map_buffer = substr(s,2) " "
+    } else mapping(s, indent, 0)
+}
+END {
+    if (tag_flow) fail("unterminated flow tags")
+    if (map_buffer != "") fail("unterminated flow mapping")
+    if (tag_indent >= 0 && !block_tags) fail("missing tags list")
+    if (timeout_indent >= 0) fail("missing timeout value")
+    exit failed ? 1 : 0
+}
+' "${1:-.gitlab-ci.yml}" >&2

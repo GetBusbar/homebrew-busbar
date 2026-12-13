@@ -5,12 +5,15 @@
 //! Std only.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{CStr, OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+#[cfg(unix)]
+mod confined;
+pub use confined::{confine, Confined};
+use confined::{MAX_CHECKSUM_BYTES, MAX_FORMULA_BYTES};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -116,20 +119,9 @@ fn version_value(line: &str) -> Option<(usize, usize)> {
 
 fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut heredoc_end: Option<String> = None;
-    for (start, line) in lines(source) {
-        if heredoc_end.is_some() {
-            if heredoc_end.as_deref() == Some(line.trim_start_matches([' ', '\t'])) {
-                heredoc_end = None;
-            }
-            continue;
-        }
+    for CodeLine { start, line, .. } in ruby_lines(source)? {
         if let Some((from, to)) = version_value(line) {
             spans.push((start + from, start + to));
-        }
-        let code = strip_comment(line).trim();
-        if let Some(tag) = heredoc_tag(code) {
-            heredoc_end = Some(tag.to_string());
         }
     }
     match spans.len() {
@@ -182,41 +174,81 @@ fn validate_asset_name(asset: &str) -> Result<()> {
 
 /// Parses a standard `SHA256SUMS` file (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
 pub fn parse_checksums_file(contents: &str) -> Result<BTreeMap<String, String>> {
+    parse_checksum_bytes(contents.as_bytes())
+}
+
+fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    const MAX_ENTRIES: usize = 65_536;
+    if contents.len() as u64 > MAX_CHECKSUM_BYTES {
+        return Err("checksums file exceeds the size limit".to_string());
+    }
     let mut map = BTreeMap::new();
-    for (idx, raw_line) in contents.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
+    for (idx, raw_line) in contents.split(|&byte| byte == b'\n').enumerate() {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line_no = idx + 1;
+        if raw_line.len() > MAX_LINE_BYTES {
+            return Err(format!("checksums line {line_no}: line exceeds {MAX_LINE_BYTES} bytes"));
+        }
+        if raw_line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let line_no = idx + 1;
-        let split = line.find([' ', '\t']).ok_or_else(|| {
-            format!(
-                "checksums line {}: expected '<sha256>  <filename>'",
-                line_no
-            )
-        })?;
-        let sha = &line[..split];
-        if !is_sha256(sha) {
+        if map.len() >= MAX_ENTRIES {
+            return Err(format!("checksums file exceeds {MAX_ENTRIES} entries"));
+        }
+        let escaped = raw_line.starts_with(b"\\");
+        let line = raw_line.strip_prefix(b"\\").unwrap_or(raw_line);
+        let sha = line.get(..64).filter(|sha| sha.iter().all(u8::is_ascii_hexdigit));
+        let Some(sha) = sha else {
             return Err(format!(
-                "checksums line {}: checksums must be 64 lowercase hexadecimal digits",
+                "checksums line {}: checksums must be 64 hexadecimal digits",
                 line_no
             ));
-        }
-        let rest = line[split..].trim_start_matches([' ', '\t']);
-        let asset = rest.strip_prefix('*').unwrap_or(rest);
-        let asset = asset.strip_prefix("./").unwrap_or(asset);
-        validate_asset_name(asset).map_err(|e| format!("checksums line {}: {}", line_no, e))?;
-        if map.insert(asset.to_string(), sha.to_string()).is_some() {
+        };
+        let name = match line.get(64..) {
+            Some([b' ', b' ' | b'*', name @ ..]) if !name.is_empty() && !name.contains(&0) => name,
+            _ => return Err(format!("checksums line {line_no}: expected a checksum mode and filename")),
+        };
+        let name = if escaped {
+            decode_checksum_name(name)
+                .ok_or_else(|| format!("checksums line {line_no}: invalid filename escape"))?
+        } else {
+            name.to_vec()
+        };
+        let asset = name.strip_prefix(b"./").unwrap_or(&name);
+        let sha = sha.iter().map(|b| b.to_ascii_lowercase() as char).collect::<String>();
+        if map.insert(asset.to_vec(), sha).is_some() {
             return Err(format!(
                 "checksums line {}: duplicate archive entry '{}'",
-                line_no, asset
+                line_no, String::from_utf8_lossy(asset)
             ));
         }
     }
     if map.is_empty() {
         return Err("checksums file contains no entries".to_string());
     }
-    Ok(map)
+    // A filename with non-UTF-8 bytes cannot match a UTF-8 formula URL.
+    Ok(map.into_iter()
+        .filter_map(|(name, sha)| String::from_utf8(name).ok().map(|name| (name, sha)))
+        .collect())
+}
+
+fn decode_checksum_name(name: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = name.iter().copied();
+    let mut decoded = Vec::with_capacity(name.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'\\' {
+            match bytes.next()? {
+                b'\\' => b'\\',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                _ => return None,
+            }
+        } else {
+            byte
+        });
+    }
+    Some(decoded)
 }
 
 /// Parses explicit `ASSET=SHA256` arguments, rejecting bare positional checksums.
@@ -314,43 +346,113 @@ fn asset_from_url(raw_url: &str, target_version: Option<&str>) -> Result<String>
     Ok(resolved)
 }
 
-fn strip_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double || in_single => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'#' if !in_double && !in_single => return &line[..i],
-            _ => {}
-        }
-        i += 1;
-    }
-    line
+struct CodeLine<'a> {
+    index: usize,
+    start: usize,
+    line: &'a str,
+    code: &'a str,
 }
 
-fn heredoc_tag(code: &str) -> Option<&str> {
-    let idx = code.find("<<~").or_else(|| code.find("<<-"))?;
-    let rest = &code[idx + 3..];
-    let rest = rest
-        .strip_prefix('\'')
-        .or_else(|| rest.strip_prefix('"'))
-        .unwrap_or(rest);
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let tag = &rest[..end];
-    if tag.is_empty() {
-        None
+struct Heredoc<'a> {
+    tag: &'a str,
+    indented: bool,
+}
+
+fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
+    let rest = input.strip_prefix("<<")?;
+    let indented = rest.starts_with(['-', '~']);
+    let rest = if indented { &rest[1..] } else { rest };
+    let (tag, tail) = if rest.starts_with(['\'', '"']) {
+        let quote = rest.as_bytes()[0] as char;
+        let (tag, tail) = rest[1..].split_once(quote)?;
+        (tag, tail)
     } else {
-        Some(tag)
+        if !rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+            return None;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        rest.split_at(end)
+    };
+    Some((Heredoc { tag, indented }, input.len() - tail.len()))
+}
+
+// Lex the subset used by formula declarations. Keep original byte offsets for edits and
+// preserve quote state across lines so string and heredoc bodies cannot supply declarations.
+fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
+    let mut result = Vec::new();
+    let mut quote = None;
+    let mut block_comment = false;
+    let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
+    for (index, (start, line)) in lines(source).enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(heredoc) = heredocs.front() {
+            let candidate = if heredoc.indented { line.trim_start_matches([' ', '\t']) } else { line };
+            if candidate == heredoc.tag {
+                heredocs.pop_front();
+            }
+            continue;
+        }
+        let marker = line.split([' ', '\t']).next();
+        if block_comment {
+            if marker == Some("=end") {
+                block_comment = false;
+            }
+            continue;
+        }
+        if quote.is_none() && marker == Some("=begin") {
+            block_comment = true;
+            continue;
+        }
+        let continued_string = quote.is_some();
+        let mut end = line.len();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if let Some(delimiter) = quote {
+                if byte == delimiter {
+                    quote = None;
+                } else if byte == b'\\' {
+                    i += 2;
+                    continue;
+                }
+            } else {
+                match byte {
+                    b'\'' | b'"' => quote = Some(byte),
+                    b'#' => {
+                        end = i;
+                        break;
+                    }
+                    b'<' if i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b'(' | b',' | b'=' | b'[') =>
+                    {
+                        if let Some((heredoc, consumed)) = heredoc_opener(&line[i..]) {
+                            heredocs.push_back(heredoc);
+                            i += consumed;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if !continued_string {
+            result.push(CodeLine { index, start, line, code: line[..end].trim() });
+        }
     }
+    if let Some(heredoc) = heredocs.front() {
+        return Err(format!("unterminated Ruby heredoc '{}'", heredoc.tag));
+    }
+    if quote.is_some() {
+        return Err("unterminated Ruby string".to_string());
+    }
+    if block_comment {
+        return Err("unterminated Ruby block comment".to_string());
+    }
+    Ok(result)
 }
 
 fn classify_block_opener(code: &str) -> Option<BlockFrame> {
@@ -401,14 +503,6 @@ fn depends_on_arch(code: &str) -> Option<TargetArch> {
     } else {
         None
     }
-}
-
-fn active_os(stack: &[BlockFrame]) -> Option<TargetOs> {
-    stack.iter().rev().find_map(|f| f.os)
-}
-
-fn active_arch(stack: &[BlockFrame]) -> Option<TargetArch> {
-    stack.iter().rev().find_map(|f| f.arch)
 }
 
 fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetArch>) -> Result<()> {
@@ -474,19 +568,14 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
 }
 
 fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSlot>> {
-    let mut stack: Vec<BlockFrame> = Vec::new();
+    let mut scopes = vec![(0, BlockFrame { os: None, arch: None })];
+    let mut scope = 0;
     let mut pending_url: Option<String> = None;
     let mut slots: Vec<ShaSlot> = Vec::new();
+    let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
-    let mut heredoc_end: Option<String> = None;
 
-    for (line_index, line) in source.split('\n').enumerate() {
-        if heredoc_end.is_some() {
-            if heredoc_end.as_deref() == Some(line.trim_start_matches([' ', '\t'])) {
-                heredoc_end = None;
-            }
-            continue;
-        }
+    for CodeLine { index: line_index, line, code, .. } in ruby_lines(source)? {
         if let Some(parsed) = sha_line(line) {
             let sha_offset = parsed.ok_or_else(|| {
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
@@ -494,7 +583,6 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             let asset = pending_url
                 .take()
                 .ok_or_else(|| "sha256 line is not preceded by a url declaration".to_string())?;
-            verify_block_binding(&asset, active_os(&stack), active_arch(&stack))?;
             if !seen_assets.insert(asset.clone()) {
                 return Err(format!("duplicate archive url in formula: '{}'", asset));
             }
@@ -504,6 +592,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                 current_sha: line[sha_offset..sha_offset + 64].to_string(),
                 asset,
             });
+            slot_scopes.push(scope);
             continue;
         }
         if let Some(parsed) = url_line(line) {
@@ -515,36 +604,27 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             continue;
         }
 
-        let code = strip_comment(line).trim();
-        if code.is_empty() {
-            continue;
-        }
-        if let Some(tag) = heredoc_tag(code) {
-            heredoc_end = Some(tag.to_string());
-        }
         if code == "end" {
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
-            stack.pop();
+            scope = scopes[scope].0;
             continue;
         }
         if let Some(arch) = depends_on_arch(code) {
-            if let Some(existing) = active_arch(&stack) {
-                if existing != arch {
-                    return Err("conflicting architecture constraints in formula block".to_string());
-                }
+            let frame = &mut scopes[scope].1;
+            if frame.arch.is_some_and(|existing| existing != arch) {
+                return Err("conflicting architecture constraints in formula block".to_string());
             }
-            if let Some(frame) = stack.last_mut() {
-                frame.arch = Some(arch);
-            }
+            frame.arch = Some(arch);
             continue;
         }
         if let Some(frame) = classify_block_opener(code) {
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
-            stack.push(frame);
+            scopes.push((scope, frame));
+            scope = scopes.len() - 1;
         }
     }
 
@@ -553,6 +633,26 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     }
     if slots.is_empty() {
         return Err("formula has no url/sha256 entries".to_string());
+    }
+    // Parents precede children. Resolve inherited constraints after all declarations
+    // have been collected, including dependencies written after a URL or child block.
+    for index in 1..scopes.len() {
+        let (parent, frame) = scopes[index];
+        let inherited = scopes[parent].1;
+        if inherited.arch.zip(frame.arch).is_some_and(|(a, b)| a != b) {
+            return Err("conflicting architecture constraints in formula block".to_string());
+        }
+        if inherited.os.zip(frame.os).is_some_and(|(a, b)| a != b) {
+            return Err("conflicting OS constraints in formula block".to_string());
+        }
+        scopes[index].1 = BlockFrame {
+            arch: frame.arch.or(inherited.arch),
+            os: frame.os.or(inherited.os),
+        };
+    }
+    for (slot, scope) in slots.iter().zip(slot_scopes) {
+        let frame = scopes[scope].1;
+        verify_block_binding(&slot.asset, frame.os, frame.arch)?;
     }
     Ok(slots)
 }
@@ -571,113 +671,21 @@ pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     Ok(slots.into_iter().map(|s| s.asset).collect())
 }
 
-/// A regular file proven to resolve inside the root it was confined to (see [`confine`]); the
-/// only handle this tool reads or replaces a formula through.
-#[derive(Debug)]
-pub struct Confined(PathBuf);
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-impl Confined {
-    /// The canonical path, inside the root.
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// The whole file as text.
-    pub fn read(&self) -> Result<String> {
-        fs::read_to_string(&self.0).map_err(|e| format!("{}: {}", self.0.display(), e))
-    }
-
-    /// Replaces the file with `contents` atomically, keeping its permission bits.
-    pub fn replace(&self, contents: &str) -> Result<()> {
-        write_atomically(&self.0, contents)
-    }
-}
-
-/// Only reachable through [`Confined::replace`], so `path` is always a confined, canonical file.
-fn write_atomically(path: &Path, contents: &str) -> Result<()> {
-    let io = |e: std::io::Error| format!("{}: {}", path.display(), e);
-    let parent: PathBuf = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(
-        ".{}.{}-{}.tmp",
-        name,
-        std::process::id(),
-        COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
-    ));
-    let mut created = false;
-    let result = (|| -> Result<()> {
-        let mode = fs::metadata(path).map_err(io)?.permissions().mode() & 0o777;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(io)?;
-        created = true;
-        out.write_all(contents.as_bytes()).map_err(io)?;
-        out.flush().map_err(io)?;
-        out.sync_all().map_err(io)?;
-        drop(out);
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(mode)).map_err(io)?;
-        fs::rename(&temporary, path).map_err(io)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        if created {
-            let _ = fs::remove_file(&temporary);
-        }
-        return result;
-    }
-    // Best effort: the formula is already updated, so a failed directory sync must not
-    // report the update as failed.
-    if let Ok(directory) = fs::File::open(&parent) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
-}
-
-/// Resolves `path` against `root` and refuses anything that leaves it: parent (`..`)
-/// components, absolute paths outside the root, and symlinks that escape it.
-/// Returns the canonical path, which is the only form that is ever read or written.
-pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "{}: path must not contain '..' components",
-            path.display()
-        ));
-    }
-    let canonical_root =
-        fs::canonicalize(root).map_err(|e| format!("{}: {}", root.display(), e))?;
-    let canonical = fs::canonicalize(canonical_root.join(path))
-        .map_err(|e| format!("{}: {}", path.display(), e))?;
-    if !canonical.starts_with(&canonical_root) {
-        return Err(format!(
-            "{}: path resolves outside the working directory {}",
-            path.display(),
-            canonical_root.display()
-        ));
-    }
-    if !canonical.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    Ok(Confined(canonical))
-}
-
 pub fn update(
     root: &Path,
     path: &Path,
     checksums: &Checksums,
     version: Option<&str>,
+) -> Result<()> {
+    update_with_temp(root, path, checksums, version, None)
+}
+
+fn update_with_temp(
+    root: &Path,
+    path: &Path,
+    checksums: &Checksums,
+    version: Option<&str>,
+    temporary: Option<&CStr>,
 ) -> Result<()> {
     let map = match checksums {
         Checksums::Exact(m) | Checksums::Manifest(m) => m,
@@ -686,14 +694,18 @@ pub fn update(
         return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
     }
     for (asset, sha) in map {
-        validate_asset_name(asset)?;
+        if matches!(checksums, Checksums::Exact(_)) {
+            validate_asset_name(asset)?;
+        }
         if !is_sha256(sha) {
             return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
         }
     }
 
     let formula = confine(root, path)?;
-    let mut source = formula.read()?;
+    let _lock = formula.lock()?;
+    let input = formula.open()?;
+    let mut source = formula.read_text(&input, MAX_FORMULA_BYTES)?;
 
     let version_span = if let Some(new_ver) = version {
         let span = newer_version_span(&source, new_ver)?
@@ -774,53 +786,72 @@ pub fn update(
         }
         out.push_str(line);
     }
-    formula.replace(&out)
+    let generated;
+    let temporary = match temporary {
+        Some(name) => name,
+        None => {
+            generated = formula.temporary_name();
+            &generated
+        }
+    };
+    formula.replace_locked(&input, &out, temporary)
 }
 
 /// Runs the tool for `args` (without the program name); Ok holds the text for stdout.
 pub fn run(args: &[String]) -> std::result::Result<String, Failure> {
+    run_os(args)
+}
+
+/// Runs with native path arguments and validates UTF-8 only for text arguments.
+pub fn run_os(args: &[impl AsRef<OsStr>]) -> std::result::Result<String, Failure> {
     let root = std::env::current_dir()
         .map_err(|e| Failure::Error(format!("cannot determine the working directory: {}", e)))?;
-    run_in(&root, args)
+    run_in_os(&root, args)
 }
 
 /// Like `run`, but the formula (and any `--checksums` file) must live under `root`.
 pub fn run_in(root: &Path, args: &[String]) -> std::result::Result<String, Failure> {
-    let mut positional: Vec<String> = Vec::new();
+    run_in_os(root, args)
+}
+
+fn text_arg(arg: &OsStr, name: &str) -> std::result::Result<String, Failure> {
+    arg.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::Usage(format!("{name} must be valid UTF-8")))
+}
+
+fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<String, Failure> {
+    let mut positional: Vec<OsString> = Vec::new();
     let mut version: Option<String> = None;
     let mut check: Option<String> = None;
-    let mut checksums_file: Option<String> = None;
-    let mut iter = args.iter();
+    let mut checksums_file = None;
+    let mut iter = args.iter().map(|arg| arg.as_ref());
     let mut only_positional = false;
     while let Some(arg) = iter.next() {
-        let mut option =
-            |name: &str, slot: &mut Option<String>| -> std::result::Result<(), Failure> {
-                let value = match arg.strip_prefix(&format!("{}=", name)) {
-                    Some(v) => v.to_string(),
-                    None => iter
-                        .next()
-                        .ok_or_else(|| Failure::Usage(format!("{} expects one argument", name)))?
-                        .clone(),
-                };
-                *slot = Some(value);
-                Ok(())
-            };
         if only_positional {
-            positional.push(arg.clone());
+            positional.push(arg.to_owned());
         } else if arg == "--" {
             only_positional = true;
-        } else if arg == "--version" || arg.starts_with("--version=") {
-            option("--version", &mut version)?;
-        } else if arg == "--check-version" || arg.starts_with("--check-version=") {
-            option("--check-version", &mut check)?;
-        } else if arg == "--checksums" || arg.starts_with("--checksums=") {
-            option("--checksums", &mut checksums_file)?;
         } else if arg == "-h" || arg == "--help" {
             return Ok(format!("{}\n", USAGE));
-        } else if arg.starts_with("--") {
-            return Err(Failure::Usage(format!("unrecognized argument: {}", arg)));
+        } else if arg.as_bytes().starts_with(b"--") {
+            let mut fields = arg.as_bytes().splitn(2, |&byte| byte == b'=');
+            let name = text_arg(OsStr::from_bytes(fields.next().unwrap_or_default()), "option")?;
+            if !matches!(name.as_str(), "--version" | "--check-version" | "--checksums") {
+                return Err(Failure::Usage(format!("unrecognized argument: {name}")));
+            }
+            let value = fields
+                .next()
+                .map(OsStr::from_bytes)
+                .or_else(|| iter.next())
+                .ok_or_else(|| Failure::Usage(format!("{name} expects one argument")))?;
+            match name.as_str() {
+                "--version" => version = Some(text_arg(value, &name)?),
+                "--check-version" => check = Some(text_arg(value, &name)?),
+                _ => checksums_file = Some(PathBuf::from(value)),
+            }
         } else {
-            positional.push(arg.clone());
+            positional.push(arg.to_owned());
         }
     }
     if positional.is_empty() {
@@ -846,16 +877,20 @@ pub fn run_in(root: &Path, args: &[String]) -> std::result::Result<String, Failu
                 "--checksums cannot be combined with explicit ASSET=SHA256 arguments".to_string(),
             ));
         }
-        let confined_sums = confine(root, Path::new(&sums_path)).map_err(Failure::Error)?;
-        let sums_text = confined_sums.read().map_err(Failure::Error)?;
-        Checksums::Manifest(parse_checksums_file(&sums_text).map_err(Failure::Error)?)
+        let confined_sums = confine(root, &sums_path).map_err(Failure::Error)?;
+        let input = confined_sums.open().map_err(Failure::Error)?;
+        let sums = confined_sums.read_bytes(&input, MAX_CHECKSUM_BYTES).map_err(Failure::Error)?;
+        Checksums::Manifest(parse_checksum_bytes(&sums).map_err(Failure::Error)?)
     } else {
         if positional.is_empty() {
             return Err(Failure::Usage(
                 "expected --checksums FILE or ASSET=SHA256 arguments".to_string(),
             ));
         }
-        Checksums::Exact(parse_asset_pairs(&positional).map_err(Failure::Error)?)
+        let pairs = positional.iter()
+            .map(|arg| text_arg(arg, "ASSET=SHA256"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Checksums::Exact(parse_asset_pairs(&pairs).map_err(Failure::Error)?)
     };
     update(root, &formula, &checksums, version.as_deref()).map_err(Failure::Error)?;
     Ok(String::new())
@@ -864,6 +899,11 @@ pub fn run_in(root: &Path, args: &[String]) -> std::result::Result<String, Failu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     const MAC_ARM: &str = "busbar-aarch64-apple-darwin.tar.gz";
     const LINUX_INTEL: &str = "busbar-x86_64-unknown-linux-gnu.tar.gz";
@@ -925,7 +965,7 @@ mod tests {
             fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n != "busbar.rb")
+                .filter(|n| n != "busbar.rb" && n != ".busbar.rb.set-shas.lock")
                 .collect()
         }
     }
@@ -1013,8 +1053,9 @@ mod tests {
         let sums = dir.write_named(
             "SHA256SUMS",
             &format!(
-                "{}  busbar-x86_64-pc-windows-msvc.zip\n{} *./{}\n{}  {}\n",
+                "{}  release notes.txt\n\\{}  notes\\nwith\\\\escapes.txt\n{} *./{}\n{}  {}\n",
                 hex('f'),
+                hex('e'),
                 hex('d'),
                 LINUX_INTEL,
                 hex('c'),
@@ -1479,5 +1520,195 @@ mod tests {
             Err(Failure::Usage(_))
         ));
         assert!(run(&args(&["--help"])).unwrap().contains("usage:"));
+    }
+
+    #[test]
+    fn ruby_caveats_strings_and_heredocs_do_not_supply_declarations() {
+        let samples = [
+            "    <<~EOS\n      version \"9.9.9\"\n      url \"ignored\"\n    EOS\n",
+            "    <<CAVEATS\nversion \"1.5.5\"\n  CAVEATS\nversion \"9.9.9\"\nCAVEATS\n",
+            "    <<-'EOT'\n      version \"9.9.9\"\n    EOT\n",
+            "    <<~\"EOT\"\n      version \"9.9.9\"\n    EOT\n",
+            "    \"literal <<-EOF and \\\"quotes\\\"\" # <<IGNORED\n",
+            "    'literal <<-EOF and \\'quotes\\'' # <<IGNORED\n",
+            "    \"multiline\nversion '9.9.9'\n<<EOF\n    \"\n",
+            "    [<<ONE, <<~TWO]\nversion \"9.9.9\"\nONE\n      version \"8.8.8\"\n    TWO\n",
+            "=begin\nversion \"9.9.9\"\n<<MISSING\n=end\n",
+        ];
+        for caveats in samples {
+            let dir = Dir::new("caveats");
+            let insert = |source: String| {
+                source.replace("  on_linux do", &format!("  def caveats\n{caveats}  end\n  on_linux do"))
+            };
+            let original = insert(formula("1.5.5", &two('a', 'b')));
+            let path = dir.write(&original);
+            assert!(is_newer(&original, "1.5.6").unwrap());
+            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                insert(formula("1.5.6", &two('c', 'd')))
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_heredoc_rejects_version_checks_and_updates() {
+        let dir = Dir::new("unterminated");
+        let original = formula("1.5.5", &two('a', 'b')).replace("  on_linux do", "  <<~MISSING\n  on_linux do");
+        let path = dir.write(&original);
+        assert!(is_newer(&original, "1.5.6").unwrap_err().contains("unterminated Ruby heredoc"));
+        assert!(update(&dir.0, &path, &exact_two('c', 'd'), None)
+            .unwrap_err().contains("unterminated Ruby heredoc"));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn late_arch_dependency_validates_earlier_archive() {
+        let template = format!(
+            "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    url \"#{{BASE}}/{LINUX_INTEL}\"\n    sha256 \"{}\"\n    depends_on arch: :ARCH\n  end\nend\n",
+            hex('a')
+        );
+        assert_eq!(verify_formula(&template.replace(":ARCH", ":x86_64")).unwrap(), [LINUX_INTEL]);
+        assert!(verify_formula(&template.replace(":ARCH", ":arm64"))
+            .unwrap_err().contains("does not match enclosing arm64 block"));
+    }
+
+    #[test]
+    fn atomic_update_preserves_existing_temp_file_on_collision() {
+        let dir = Dir::new("collision");
+        let original = formula("1.0.0", &two('a', 'b'));
+        let path = dir.write(&original);
+        let name = c".busbar.rb.collision.tmp";
+        let sentinel_path = dir.0.join(OsStr::from_bytes(name.to_bytes()));
+        let sentinel = b"existing temporary contents\x00\xff";
+        fs::write(&sentinel_path, sentinel).unwrap();
+        assert!(update_with_temp(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.0.1"),
+            Some(name)
+        ).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel);
+        fs::remove_file(sentinel_path).unwrap();
+        update_with_temp(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.1"), Some(name)).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), formula("1.0.1", &two('c', 'd')));
+    }
+
+    #[test]
+    fn replacing_a_parent_with_a_symlink_cannot_redirect_io() {
+        let inside = Dir::new("parent-swap");
+        let outside = Dir::new("external");
+        let target = outside.write("external");
+        let parent = inside.0.join("sub");
+        let moved = inside.0.join("original");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("busbar.rb"), "original").unwrap();
+        let confined = confine(&inside.0, Path::new("sub/busbar.rb")).unwrap();
+        fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside.0, &parent).unwrap();
+
+        assert_eq!(confined.read().unwrap(), "original");
+        confined.replace("replacement").unwrap();
+        assert_eq!(fs::read_to_string(moved.join("busbar.rb")).unwrap(), "replacement");
+        assert_eq!(fs::read_to_string(target).unwrap(), "external");
+        assert!(confine(&inside.0, Path::new("sub/busbar.rb")).is_err());
+    }
+
+    #[test]
+    fn waiting_update_checks_the_version_after_the_lock_is_released() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let dir = Dir::new("locked");
+        let path = dir.write(&formula("1.5.5", &two('a', 'b')));
+        let handle = confine(&dir.0, &path).unwrap();
+        let lock = handle.lock().unwrap();
+        let root = dir.0.clone();
+        let worker_path = path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            finished_tx.send(update(&root, &worker_path, &exact_two('c', 'd'), Some("1.5.6"))).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let before_rename = finished_rx.recv_timeout(Duration::from_millis(100));
+        let latest = formula("1.5.7", &two('e', 'f'));
+        handle.replace_locked(&handle.open().unwrap(), &latest, &handle.temporary_name()).unwrap();
+        let before_unlock = finished_rx.recv_timeout(Duration::from_millis(100));
+        drop(lock);
+        worker.join().unwrap();
+        assert_eq!(before_rename, Err(RecvTimeoutError::Timeout));
+        assert_eq!(before_unlock, Err(RecvTimeoutError::Timeout));
+        assert_eq!(
+            finished_rx.recv().unwrap().unwrap_err(),
+            "release version must be newer than the formula"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), latest);
+    }
+
+    #[test]
+    fn cli_rejects_oversized_formula_and_manifest_before_parsing() {
+        let dir = Dir::new("limits");
+        let path = dir.write("invalid formula");
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_FORMULA_BYTES + 1).unwrap();
+        let file = path.to_str().unwrap();
+        assert!(matches!(
+            run_in(&dir.0, &args(&[file, "--check-version", "1.0.1"])),
+            Err(Failure::Error(message)) if message.contains("input exceeds 1048576 bytes")
+        ));
+        let sums = fs::File::create(dir.0.join("SHA256SUMS")).unwrap();
+        sums.set_len(MAX_CHECKSUM_BYTES + 1).unwrap();
+        assert!(matches!(
+            run_in(&dir.0, &args(&[file, "--checksums", "SHA256SUMS"])),
+            Err(Failure::Error(message)) if message.contains("input exceeds 16777216 bytes")
+        ));
+        let oversized_line = format!("{}  {}", hex('a'), "x".repeat(64 * 1024));
+        assert!(parse_checksums_file(&oversized_line).unwrap_err().contains("line exceeds"));
+    }
+
+    #[test]
+    fn manifest_bounds_entries_and_accepts_unrelated_native_filename_bytes() {
+        let sha = hex('a');
+        let mut manifest = format!("{sha}  {MAC_ARM}\n{sha}  unrelated-").into_bytes();
+        manifest.extend_from_slice(b"\xff\n");
+        let entries = parse_checksum_bytes(&manifest).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[MAC_ARM], sha);
+
+        use std::fmt::Write as _;
+        let mut manifest = String::new();
+        for index in 0..=65_536 {
+            writeln!(manifest, "{sha}  asset-{index}").unwrap();
+        }
+        assert!(parse_checksums_file(&manifest).unwrap_err().contains("exceeds 65536 entries"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cli_preserves_non_utf8_paths_and_rejects_non_utf8_text() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = Dir::new("native-paths");
+        let formula_name = OsString::from_vec(b"formula-\xff.rb".to_vec());
+        let sums_name = OsString::from_vec(b"sums-\xff".to_vec());
+        let path = dir.0.join(&formula_name);
+        fs::write(&path, formula("1.0.0", &two('a', 'b'))).unwrap();
+        fs::write(dir.0.join(&sums_name), format!(
+            "{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')
+        )).unwrap();
+
+        let mut inline = OsString::from("--checksums=");
+        inline.push(sums_name);
+        run_in_os(&dir.0, &[formula_name.clone(), inline]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), formula("1.0.0", &two('c', 'd')));
+
+        let bad_text = OsString::from_vec(vec![0xff]);
+        assert!(matches!(
+            run_in_os(&dir.0, &[formula_name, "--version".into(), bad_text]),
+            Err(Failure::Usage(message)) if message.contains("valid UTF-8")
+        ));
     }
 }
