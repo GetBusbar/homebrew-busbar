@@ -16,6 +16,13 @@ reject() {
 }
 
 sh scripts/ci/check_formulae.sh >/dev/null
+sed 's@/GetBusbar/busbar/releases/@/GetBusbar/busbar-cli-admin/releases/@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+sed 's@/GetBusbar/busbar-cli-admin/releases/@/GetBusbar/busbar/releases/@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
 sed 's/^  desc \(.*\)$/  desc(\1/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'Ruby syntax error'
 

@@ -18,6 +18,10 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
   ! grep -q 'BUSBAR_PROVIDERS' "$f" || err "$f: references retired BUSBAR_PROVIDERS env var"
 done
 for f in Formula/busbar.rb Formula/busbar-admin.rb; do
+  case "$f" in
+    Formula/busbar.rb) release_repo=GetBusbar/busbar ;;
+    Formula/busbar-admin.rb) release_repo=GetBusbar/busbar-cli-admin ;;
+  esac
   n=$(count '^  version "[0-9]+\.[0-9]+\.[0-9]+"$' "$f")
   [ "$n" -eq 1 ] || err "$f: expected exactly one version line, got $n"
   urls=$(count '^[[:space:]]*url ' "$f")
@@ -27,8 +31,8 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   dup=$(grep -E '^[[:space:]]*sha256 ' "$f" | sed -E 's/^[[:space:]]+//' | sort | uniq -d | wc -l | tr -d ' ')
   [ "$dup" -eq 0 ] || err "$f: duplicate sha256"
   b_all=$(count '^[[:space:]]*BASE[[:space:]]*=' "$f")
-  b=$(count '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/GetBusbar/[^"/]+/releases/download/v#\{version\}"(\.freeze)?$' "$f")
-  [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/GetBusbar/.../releases/download/v#{version} line"
+  b=$(count '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$' "$f")
+  [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} line"
   bad=$(grep -E '^[[:space:]]*url ' "$f" | grep -Ev 'url "#\{BASE\}/[^"]*"$' | wc -l | tr -d ' ')
   [ "$bad" -eq 0 ] || err "$f: url not under #{BASE}"
   hard=$(count '^[[:space:]]*url .*[0-9]+\.[0-9]+\.[0-9]+' "$f")

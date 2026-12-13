@@ -134,25 +134,25 @@ impl Confined {
         Ok(bytes)
     }
 
-    fn sibling_name(&self, suffix: &str) -> CString {
-        let mut bytes = b".".to_vec();
-        bytes.extend_from_slice(self.name.as_bytes());
-        bytes.extend_from_slice(suffix.as_bytes());
-        CString::new(bytes).expect("sibling names contain no NUL")
-    }
-
-    pub(crate) fn temporary_name(&self) -> CString {
-        self.sibling_name(&format!(
-            ".{}-{}.tmp",
+    pub(crate) fn temporary_name() -> CString {
+        CString::new(format!(
+            ".set-shas-{}-{}.tmp",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ))
+        .expect("temporary names contain no NUL")
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
         // Keep the sidecar inode in place so concurrent callers always lock the same file,
         // including callers that arrive after the formula has been replaced.
-        let name = self.sibling_name(".set-shas.lock");
+        // FNV-1a over the native basename keeps the lock name bounded and stable across processes.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in self.name.as_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let name = CString::new(format!(".set-shas-{hash:016x}.lock"))
+            .expect("lock names contain no NUL");
         let lock = self.open_regular(&name, O_RDWR | O_CREAT)?;
         #[cfg(test)]
         if let Some(notify) = LOCK_CONTENDED.with(|hook| hook.take()) {
@@ -168,7 +168,7 @@ impl Confined {
 
     pub fn replace(&self, contents: &str) -> Result<()> {
         let _lock = self.lock()?;
-        self.replace_locked(&self.open()?, contents, &self.temporary_name())
+        self.replace_locked(&self.open()?, contents, &Self::temporary_name())
     }
 
     pub(crate) fn replace_locked(&self, input: &File, contents: &str, temporary: &CStr) -> Result<()> {
