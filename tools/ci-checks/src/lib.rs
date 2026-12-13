@@ -115,11 +115,23 @@ fn version_value(line: &str) -> Option<(usize, usize)> {
 }
 
 fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
-    let spans: Vec<(usize, usize)> = lines(source)
-        .filter_map(|(start, line)| {
-            version_value(line).map(|(from, to)| (start + from, start + to))
-        })
-        .collect();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut heredoc_end: Option<String> = None;
+    for (start, line) in lines(source) {
+        if heredoc_end.is_some() {
+            if heredoc_end.as_deref() == Some(line.trim_start_matches([' ', '\t'])) {
+                heredoc_end = None;
+            }
+            continue;
+        }
+        if let Some((from, to)) = version_value(line) {
+            spans.push((start + from, start + to));
+        }
+        let code = strip_comment(line).trim();
+        if let Some(tag) = heredoc_tag(code) {
+            heredoc_end = Some(tag.to_string());
+        }
+    }
     match spans.len() {
         0 => Ok(None),
         1 => Ok(Some(spans[0])),
@@ -470,7 +482,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
 
     for (line_index, line) in source.split('\n').enumerate() {
         if heredoc_end.is_some() {
-            if heredoc_end.as_deref() == Some(line.trim()) {
+            if heredoc_end.as_deref() == Some(line.trim_start_matches([' ', '\t'])) {
                 heredoc_end = None;
             }
             continue;
@@ -600,6 +612,7 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
         std::process::id(),
         COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
     ));
+    let mut created = false;
     let result = (|| -> Result<()> {
         let mode = fs::metadata(path).map_err(io)?.permissions().mode() & 0o777;
         let mut out = fs::OpenOptions::new()
@@ -607,6 +620,7 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
             .create_new(true)
             .open(&temporary)
             .map_err(io)?;
+        created = true;
         out.write_all(contents.as_bytes()).map_err(io)?;
         out.flush().map_err(io)?;
         out.sync_all().map_err(io)?;
@@ -616,7 +630,9 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        if created {
+            let _ = fs::remove_file(&temporary);
+        }
         return result;
     }
     // Best effort: the formula is already updated, so a failed directory sync must not

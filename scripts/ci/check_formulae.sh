@@ -19,10 +19,11 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   shas=$(grep -Ec '^[[:space:]]*sha256 ' "$f")
   good=$(grep -Ec '^[[:space:]]*sha256 "[0-9a-f]{64}"$' "$f")
   [ "$urls" -gt 0 ] && [ "$urls" -eq "$shas" ] && [ "$shas" -eq "$good" ] || err "$f: url/sha256 mismatch or malformed ($urls/$shas/$good)"
-  dup=$(grep -E '^[[:space:]]*sha256 ' "$f" | sort | uniq -d | wc -l | tr -d ' ')
+  dup=$(grep -E '^[[:space:]]*sha256 ' "$f" | sed -E 's/^[[:space:]]+//' | sort | uniq -d | wc -l | tr -d ' ')
   [ "$dup" -eq 0 ] || err "$f: duplicate sha256"
-  b=$(grep -Ec '^[[:space:]]*BASE[[:space:]]*=.*/download/v#\{version\}"' "$f")
-  [ "$b" -eq 1 ] || err "$f: BASE must be one line ending in /download/v#{version}"
+  b_all=$(grep -Ec '^[[:space:]]*BASE[[:space:]]*=' "$f")
+  b=$(grep -Ec '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/GetBusbar/[^"/]+/releases/download/v#\{version\}"(\.freeze)?$' "$f")
+  [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/GetBusbar/.../releases/download/v#{version} line"
   bad=$(grep -E '^[[:space:]]*url ' "$f" | grep -Ev 'url "#\{BASE\}/[^"]*"$' | wc -l | tr -d ' ')
   [ "$bad" -eq 0 ] || err "$f: url not under #{BASE}"
   hard=$(grep -E '^[[:space:]]*url ' "$f" | grep -Ec '[0-9]+\.[0-9]+\.[0-9]+' || true)
