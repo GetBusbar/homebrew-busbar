@@ -108,6 +108,28 @@ job: {
   "tags":["native"]
 }
 YAML
+reject 'multiline quoted scalars are not allowed in runner tags/timeout' <<'YAML'
+job:
+  tags: ["na\
+    tive"]
+YAML
+reject 'multiline quoted scalars are not allowed in runner tags/timeout' <<'YAML'
+job:
+  tags:
+    - "na\
+      tive"
+YAML
+reject 'multiline quoted scalars are not allowed in runner tags/timeout' <<'YAML'
+job: {
+  tags: ["na\
+    tive"]
+}
+YAML
+reject 'multiline quoted scalars are not allowed in runner tags/timeout' <<'YAML'
+job:
+  timeout: '3
+    hours'
+YAML
 
 sh "$checker" /dev/stdin <<'YAML'
 default:
@@ -134,7 +156,8 @@ native-job:
       : scalar text
 flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
 mirror:
-  tags: [native-protected]
+  tags: ["native-protected",
+    'linux-protected']
   timeout: 6h
 YAML
 echo "check_ci_policy self-test OK"
