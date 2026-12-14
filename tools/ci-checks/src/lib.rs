@@ -1339,11 +1339,24 @@ fn platform_condition(statement: &str) -> Option<BlockFrame> {
         return None;
     }
     let condition = tail.trim();
-    let condition = condition.strip_suffix(" then").unwrap_or(condition);
-    let condition = condition
+    let mut condition = condition.strip_suffix(" then").unwrap_or(condition).trim_end();
+    while let Some(inner) = condition
         .strip_prefix('(')
         .and_then(|inner| inner.strip_suffix(')'))
-        .map_or(condition, str::trim);
+    {
+        let mut depth = 0usize;
+        for byte in inner.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        condition = inner.trim();
+    }
     match condition {
         "OS.mac?" | "OS.linux?" | "Hardware::CPU.arm?" | "Hardware::CPU.intel?" => {
             platform_selector(condition)
@@ -1824,9 +1837,9 @@ fn extract_slots(
         .iter()
         .filter_map(|&scope| scopes[scope].1.os.zip(scopes[scope].1.arch))
         .collect();
-    let targets = documented_targets.unwrap_or(&explicit_targets);
+    let supported = documented_targets.unwrap_or(&explicit_targets);
     for &(scope, requirement, declaration) in &requirements {
-        for &(os, arch) in targets {
+        for &(os, arch) in supported {
             if scopes[scope].1.selects(os, arch) && !requirement.selects(os, arch) {
                 return Err(format!(
                     "platform requirement excludes active target {os:?}/{arch:?}: {declaration}"
@@ -1842,7 +1855,7 @@ fn extract_slots(
             continue;
         }
 
-        let mut selected = targets
+        let mut selected = supported
             .iter()
             .copied()
             .filter(|&(os, arch)| frame.selects(os, arch));
@@ -1857,12 +1870,24 @@ fn extract_slots(
             ));
         }
     }
+    let targets = if documented_targets.is_some() {
+        &BUSBAR_TARGETS[..]
+    } else {
+        supported
+    };
     for &(os, arch) in targets {
         let count = slot_scopes
             .iter()
             .filter(|&&scope| scopes[scope].1.selects(os, arch))
             .count();
-        if count != 1 {
+        if !supported.contains(&(os, arch)) {
+            let excluded = requirements.iter().any(|&(scope, requirement, _)| {
+                scopes[scope].1.selects(os, arch) && !requirement.selects(os, arch)
+            });
+            if count != 0 && !excluded {
+                return Err(format!("archive applies to unsupported platform {os:?}/{arch:?}"));
+            }
+        } else if count != 1 {
             return Err(format!("expected exactly one archive for {os:?}/{arch:?}, found {count}"));
         }
     }
@@ -3953,10 +3978,32 @@ mod tests {
 
         let predicates = source
             .replace("on_macos do", "if OS.mac?")
-            .replace("on_linux do", "if OS.linux?")
+            .replace("on_linux do", "if ((OS.linux?))")
             .replace("on_arm do", "if Hardware::CPU.arm?")
             .replace("on_intel do", "if Hardware::CPU.intel?");
-        assert_eq!(verify_formula(&predicates), verify_formula(source));
+        assert_eq!(verify_formula(&predicates).unwrap(), verify_formula(source).unwrap());
+        assert!(platform_condition("if (OS.linux?) && (OS.mac?)").is_none());
+    }
+
+    #[test]
+    fn admin_linux_arm64_requires_an_archive_selector_or_platform_requirement() {
+        let source = include_str!("../../../Formula/busbar-admin.rb");
+        let (prefix, linux) = source.split_once("  on_linux do\n").unwrap();
+        let (_, linux) = linux.split_once('\n').unwrap();
+        let unguarded = format!("{prefix}  on_linux do\n{linux}");
+        assert!(verify_formula(&unguarded)
+            .unwrap_err()
+            .contains("archive applies to unsupported platform Linux/Arm64"));
+
+        let (archive, rest) = linux.split_once("  end\n").unwrap();
+        let selected =
+            format!("{prefix}  on_linux do\n    on_intel do\n{archive}    end\n  end\n{rest}");
+        let excluded = format!(
+            "{prefix}  on_linux do\n    on_arm do\n      depends_on :macos\n    end\n{linux}"
+        );
+        let expected = verify_formula(source).unwrap();
+        assert_eq!(verify_formula(&selected).unwrap(), expected);
+        assert_eq!(verify_formula(&excluded).unwrap(), expected);
     }
 
     #[test]
