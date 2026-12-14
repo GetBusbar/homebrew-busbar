@@ -169,9 +169,19 @@ impl Confined {
         Ok(lock)
     }
 
+    pub(crate) fn open_for_update(&self, lock: &File) -> Result<File> {
+        let input = self.open()?;
+        let target = input.metadata().map_err(|e| self.error(e))?;
+        let lock = lock.metadata().map_err(|e| self.error(e))?;
+        if (target.dev(), target.ino()) == (lock.dev(), lock.ino()) {
+            return Err(format!("{}: cannot update the directory lock file", self.path.display()));
+        }
+        Ok(input)
+    }
+
     pub fn replace(&self, contents: &str) -> Result<()> {
-        let _lock = self.lock()?;
-        self.replace_locked(&self.open()?, contents.as_bytes(), None)
+        let lock = self.lock()?;
+        self.replace_locked(&self.open_for_update(&lock)?, contents.as_bytes(), None)
     }
 
     pub(crate) fn replace_locked(

@@ -288,6 +288,28 @@ def verify_source_install(statements)
   raise "def install must call system \"cargo\", \"install\", *std_cargo_args(...)" unless valid
 end
 
+def calls_version_head?(node)
+  return false unless node.is_a?(Array)
+
+  if node[0] == :call && node.dig(1, 0) == :vcall &&
+     node.dig(1, 1, 1) == "version" && node[2].is_a?(Array) &&
+     node[2][1] == "." && node.dig(3, 1) == "head?"
+    return true
+  end
+
+  node.any? { |child| calls_version_head?(child) }
+end
+
+def verify_source_test(statements)
+  valid = statements.any? do |node|
+    node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
+      node.dig(1, 1, 0) == :fcall && node.dig(1, 1, 1, 1) == "test" &&
+      node.dig(1, 2) == [] && node.dig(2, 0) == :do_block &&
+      calls_version_head?(node.dig(2, 2))
+  end
+  raise "source formula test block must call version.head?" unless valid
+end
+
 path, release_repo = ARGV
 begin
   source = File.read(path)
@@ -312,7 +334,7 @@ begin
   end
   version, version_index = verify_version(statements, release_repo, source)
   # The source formula has a single source tarball and builds on the host.
-  if version
+  if release_repo
     verify_install(statements, binary)
     verify_base(statements, version_index, release_repo)
     assets = []
@@ -335,6 +357,7 @@ begin
   else
     verify_source_archive(statements, tree)
     verify_source_install(statements)
+    verify_source_test(statements)
   end
 rescue RuntimeError, SystemCallError => e
   warn "FAIL: #{path}: #{e.message}"
