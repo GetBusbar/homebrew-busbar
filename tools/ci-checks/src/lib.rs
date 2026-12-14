@@ -3066,7 +3066,7 @@ mod tests {
         ] {
             let dir = Dir::new("malformed");
             let source = format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n{}\n    end\n  end\nend\n",
+                "class Tap < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n{}\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('a'),
                 LINUX_INTEL,
@@ -3087,7 +3087,7 @@ mod tests {
     fn other_identifiers_starting_with_sha256_are_ignored() {
         let dir = Dir::new("ident");
         let source = format!(
-            "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+            "class Example < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
             MAC_ARM,
             hex('a')
         );
@@ -3098,7 +3098,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                "class Example < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('b')
             )
