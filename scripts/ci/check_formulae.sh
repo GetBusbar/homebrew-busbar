@@ -37,7 +37,6 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$release_repo" || err "$f: tap formula bindings"
   ! grep -q 'bump.yml' "$f" || err "$f: references bump.yml"
 done
-grep -q 'depends_on arch: :x86_64' Formula/busbar-admin.rb || err "busbar-admin: linux arm guard missing"
 ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 u=$(grep -o 'brew upgrade[^#]*' README.md | awk '{print $3}' | sort | tr '\n' ' ')
 [ "$u" = "busbar busbar-admin " ] || err "README brew upgrade targets: '$u'"

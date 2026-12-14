@@ -11,14 +11,18 @@ def command(node, name)
   node.dig(2, 1)
 end
 
-def dependency(node)
-  args = if node[0] == :method_add_arg
+def dependency_args(node)
+  if node[0] == :method_add_arg
     node.dig(2, 1, 1)
   elsif node[0] == :command_call
     node.dig(4, 1)
   else
     command(node, "depends_on")
   end
+end
+
+def dependency(node)
+  args = dependency_args(node)
   return unless args.is_a?(Array)
 
   keys = {}
@@ -252,20 +256,17 @@ def verify_source_archive(statements, tree, version)
   end
 end
 
-def unconditional_exit?(node)
+def may_exit?(node)
   return false unless node.is_a?(Array)
 
   case node[0]
   when :return, :return0, :next, :break, :redo, :retry
     return true
-  when :paren
-    return Array(node[1]).any? { |statement| unconditional_exit?(statement) }
-  when :begin
-    body = node[1]
-    return body.drop(2).all?(&:nil?) && body[1].any? { |statement| unconditional_exit?(statement) }
+  when :def, :defs, :lambda
+    # These bodies are deferred.
+    return false
   end
 
-  node = node[1] if node[0] == :method_add_arg
   name = case node[0]
          when :fcall, :vcall, :command
            node.dig(1, 1)
@@ -277,24 +278,36 @@ def unconditional_exit?(node)
              node.dig(3, 1)
            end
          end
-  %w[raise fail exit exit! abort throw].include?(name)
+  %w[raise fail exit exit! abort throw].include?(name) || node.any? { |child| may_exit?(child) }
 end
 
 def reachable_statement?(body, requirement)
   body.each_with_index do |node, index|
-    raise "unconditional exit before #{requirement}" if unconditional_exit?(node)
+    raise "possible exit before #{requirement}" if may_exit?(node)
     return true if yield(node, index)
   end
   false
 end
 
-def verify_install(statements, binary)
+def install_body(statements)
   methods = statements.select { |node| node[0] == :def && node.dig(1, 1) == "install" }
-  body = methods.size == 1 ? methods.first.dig(3, 1) : []
-  calls = body.flat_map do |node|
+  return [] unless methods.size == 1
+
+  params = methods.first[2]
+  params = params[1] if params[0] == :paren
+  _, required, _, _, post, keywords = params
+  if required || post || Array(keywords).any? { |_, default| default == false }
+    raise "def install must accept a zero-argument call"
+  end
+
+  methods.first.dig(3, 1)
+end
+
+def verify_install(statements, binary)
+  calls = install_body(statements).flat_map do |node|
     if node.is_a?(Array) && node[0] == :method_add_block &&
        command(node[1], "cd") && node.dig(2, 0) == :do_block
-      node.dig(2, 2, 1)
+      [node[1], *node.dig(2, 2, 1)]
     else
       [node]
     end
@@ -311,8 +324,7 @@ def verify_install(statements, binary)
 end
 
 def verify_source_install(statements)
-  methods = statements.select { |node| node[0] == :def && node.dig(1, 1) == "install" }
-  body = methods.size == 1 ? methods.first.dig(3, 1) : []
+  body = install_body(statements)
   valid = reachable_statement?(body, 'system "cargo", "install"') do |node, index|
     args = command(node, "system")
     next false unless args.is_a?(Array) && args[0] == :args_add_star &&
@@ -449,6 +461,24 @@ def verify_source_head(statements, tree)
   end
 end
 
+def verify_source_build_dependency(statements)
+  declaration = 'depends_on "rust" => :build'
+  expected = Ripper.sexp(declaration).dig(1, 0, 2, 1, 0, 1)
+  direct = declarations(statements, "depends_on").any? do |node|
+    next false unless statements.any? { |statement| statement.equal?(node) }
+
+    args = dependency_args(node)
+    next false unless args.is_a?(Array) && args.size == 1
+
+    entries = case args.first&.first
+              when :bare_assoc_hash then args.first[1]
+              when :hash then args.first.dig(1, 1)
+              end
+    without_token_positions(entries) == without_token_positions(expected)
+  end
+  raise "expected class-level #{declaration}" unless direct
+end
+
 path, release_repo = ARGV
 begin
   source = File.read(path)
@@ -497,6 +527,7 @@ begin
   else
     verify_source_archive(statements, tree, version)
     verify_source_head(statements, tree)
+    verify_source_build_dependency(statements)
     verify_source_install(statements)
     verify_source_test(statements)
   end
