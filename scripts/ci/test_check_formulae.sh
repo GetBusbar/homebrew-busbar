@@ -526,6 +526,16 @@ sed '/system "cargo", "install"/s/$/, "--root", "wrong-dir"/' \
 reject 'def install must call system "cargo", "install", *std_cargo_args'
 sed '/\.install "providers\.yaml"/d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call (etc/"busbar").install "providers.yaml"'
+awk '
+  /^end$/ { print "ensure\n  raise \"load failed\"" }
+  { print }
+' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'formula class body must not use rescue, else, or ensure clauses'
+awk '
+  /^    crate_path =/ { print "    OS.linux? && puts(\"Building Busbar\")" }
+  { print }
+' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do

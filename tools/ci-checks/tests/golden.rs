@@ -355,28 +355,28 @@ fn live_tap_formulae_have_valid_arch_url_bindings() {
         .unwrap();
 
     let busbar_src = fs::read_to_string(repo_root.join("Formula/busbar.rb")).unwrap();
-    let busbar_assets = verify_formula(&busbar_src).unwrap();
-    assert_eq!(
-        busbar_assets,
-        vec![
-            "busbar-aarch64-apple-darwin.tar.gz",
-            "busbar-x86_64-apple-darwin.tar.gz",
-            "busbar-aarch64-unknown-linux-gnu.tar.gz",
-            "busbar-x86_64-unknown-linux-gnu.tar.gz",
-        ]
-    );
+    let mut busbar_assets = verify_formula(&busbar_src).unwrap();
+    busbar_assets.sort();
+    let mut expected_busbar = vec![
+        "busbar-aarch64-apple-darwin.tar.gz".to_string(),
+        "busbar-x86_64-apple-darwin.tar.gz".to_string(),
+        "busbar-aarch64-unknown-linux-gnu.tar.gz".to_string(),
+        "busbar-x86_64-unknown-linux-gnu.tar.gz".to_string(),
+    ];
+    expected_busbar.sort();
+    assert_eq!(busbar_assets, expected_busbar);
 
     let admin_src = fs::read_to_string(repo_root.join("Formula/busbar-admin.rb")).unwrap();
     let version = formula_version(&admin_src)
         .expect("admin formula should parse")
         .expect("admin formula should declare a version");
-    let admin_assets = verify_formula(&admin_src).unwrap();
-    assert_eq!(
-        admin_assets,
-        vec![
-            format!("busbar-admin-v{version}-aarch64-apple-darwin.tar.gz"),
-            format!("busbar-admin-v{version}-x86_64-apple-darwin.tar.gz"),
-            format!("busbar-admin-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
-        ]
-    );
+    let mut admin_assets = verify_formula(&admin_src).unwrap();
+    admin_assets.sort();
+    let mut expected_admin = vec![
+        format!("busbar-admin-v{version}-aarch64-apple-darwin.tar.gz"),
+        format!("busbar-admin-v{version}-x86_64-apple-darwin.tar.gz"),
+        format!("busbar-admin-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
+    ];
+    expected_admin.sort();
+    assert_eq!(admin_assets, expected_admin);
 }

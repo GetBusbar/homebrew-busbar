@@ -457,7 +457,7 @@ def verify_source_install(statements)
   cargo_index = nil
   valid = reachable_statement?(body, 'system "cargo", "install"') do |node, index|
     args = command(node, "system")
-    next false unless node.dig(2, 2) == false && args.is_a?(Array) &&
+    next false unless args.is_a?(Array) && node.dig(2, 2) == false &&
                       args[0] == :args_add_star && args.size == 3 &&
                       args[1].is_a?(Array) && args[1].size == 2
 
@@ -635,7 +635,7 @@ begin
   formulae = tree[1].select { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
   raise "expected exactly one formula class" unless formulae.size == 1
 
-  statements = formulae.first.dig(3, 1)
+  statements = checked_body(formulae.first[3], "formula class body")
   binary = File.basename(path, ".rb")
   expected_class = binary.capitalize.gsub(/[-_.\s]([a-zA-Z0-9])/) { Regexp.last_match(1).upcase }
   expected_class = expected_class.tr("+", "x").sub(/(.)@(\d)/, '\1AT\2')
