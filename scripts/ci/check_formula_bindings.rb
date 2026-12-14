@@ -534,6 +534,12 @@ def source_test_matcher?(matcher, previous)
 end
 
 def test_blocks(statements)
+  competing = statements.any? do |node|
+    (node[0] == :def && node.dig(1, 1) == "test") ||
+      (node[0] == :defs && node.dig(3, 1) == "test")
+  end
+  raise "competing test method definition is not allowed" if competing
+
   statements.select do |node|
     next false unless node[0] == :method_add_block
 

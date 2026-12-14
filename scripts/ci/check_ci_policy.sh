@@ -1,14 +1,15 @@
 #!/bin/sh
 # Check policy keys in the block mappings and flow collections used by GitLab CI.
 set -eu
-awk '
+file=${1:-.gitlab-ci.yml}
+awk -v file="$file" '
 function trim(s) {
     sub(/^[[:space:]]+/, "", s)
     sub(/[[:space:]]+$/, "", s)
     return s
 }
 function fail(message) {
-    print FILENAME ":" FNR ": " message
+    print file ":" FNR ": " message
     failed = 1
 }
 function timeout(value, indent,    first,hours) {
@@ -270,7 +271,7 @@ function flow_list(s, role,    n,c,item) {
     return ""
 }
 function job_error(name, message) {
-    print FILENAME ":" jobs[name] ": job " name " " message
+    print file ":" jobs[name] ": job " name " " message
     failed = 1
 }
 function resolve(name,    i,base) {
@@ -497,4 +498,4 @@ END {
             job_error(job, "requires an explicit or inherited timeout of at least 3h")
     exit failed ? 1 : 0
 }
-' "${1:-.gitlab-ci.yml}" >&2
+' < "$file" >&2
