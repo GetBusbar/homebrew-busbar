@@ -26,8 +26,8 @@ set-shas FORMULA --check-shas [--expected-version VERSION] (--checksums FILE | A
 set-shas FORMULA --check-version VERSION\n\n\
 Each checksum must be bound to the exact archive filename referenced by a url\n\
 declaration in the formula (either via a SHA256SUMS file or ASSET=SHA256 pairs).\n\
-Checksum-only updates of versioned formulae require --expected-version.\n\
-VERSION must match the current formula version under the directory lock.\n\
+Checksum-only updates and --check-shas require --expected-version for versioned formulae.\n\
+VERSION must match the current formula version, checked under the directory lock for updates.\n\
 --check-shas (alias --verify) compares the formula against supplied checksums without writing.\n\
 Positional bare SHA256 values are rejected to prevent silent architecture swaps.\n\n\
 The directory lock serializes cooperating release writers. Before rename,\n\
@@ -557,6 +557,50 @@ fn identifier_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '?')
 }
 
+// The question mark is already known to be in a value position.
+fn ruby_character_len(tail: &str) -> Option<usize> {
+    let first = tail.chars().next()?;
+    if first != '\\' {
+        let rest = &tail[first.len_utf8()..];
+        if first.is_whitespace() || (identifier_char(first) && rest.starts_with(identifier_char)) {
+            return None;
+        }
+        return Some(first.len_utf8());
+    }
+
+    let mut escape = &tail[1..];
+    while let Some(rest) = escape
+        .strip_prefix("C-")
+        .or_else(|| escape.strip_prefix("M-"))
+        .or_else(|| escape.strip_prefix('c'))
+    {
+        if let Some(nested) = rest.strip_prefix('\\') {
+            escape = nested;
+        } else {
+            let last = rest.chars().next()?;
+            return Some(tail.len() - rest.len() + last.len_utf8());
+        }
+    }
+    let len = match escape.chars().next()? {
+        'u' if escape.starts_with("u{") => escape.find('}')? + 1,
+        'u' | 'x' => {
+            let max_digits = if escape.starts_with('u') { 4 } else { 2 };
+            1 + escape[1..]
+                .bytes()
+                .take(max_digits)
+                .take_while(u8::is_ascii_hexdigit)
+                .count()
+        }
+        '0'..='7' => escape
+            .bytes()
+            .take(3)
+            .take_while(|b| matches!(*b, b'0'..=b'7'))
+            .count(),
+        c => c.len_utf8(),
+    };
+    Some(tail.len() - escape.len() + len)
+}
+
 fn operand_before_operator(before: &str, is_local: impl FnOnce(&str) -> bool) -> bool {
     if before.ends_with([')', ']', '}', '\'', '"', '`']) {
         return true;
@@ -870,6 +914,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut version_call = false;
         let mut sha_call = false;
         let mut block_parameter_start = None;
+        let mut character_end = None;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
@@ -988,6 +1033,20 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     }
                 };
                 match byte {
+                    b'?' => {
+                        let prefix = &line[..i];
+                        let before = prefix.trim_end();
+                        if !prefix.ends_with(identifier_char)
+                            && character_end != Some(before.len())
+                            && !operand_before_operator(before, is_local)
+                        {
+                            if let Some(len) = ruby_character_len(&line[i + 1..]) {
+                                i += 1 + len;
+                                character_end = Some(i);
+                                continue;
+                            }
+                        }
+                    }
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => {
                         paren_depth += 1;
@@ -1069,7 +1128,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             local_scopes.parameters.remove(&opener);
                         }
                     }
-                    b'/' if regex_opener(&line[..i], &bytes[i + 1..], is_local) => {
+                    b'/' if character_end != Some(line[..i].trim_end().len())
+                        && regex_opener(&line[..i], &bytes[i + 1..], is_local) =>
+                    {
                         regex_class = Some(false);
                     }
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
@@ -1088,6 +1149,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     b'<' if bytes[i..].starts_with(b"<<")
                         && (i == 0 || bytes[i - 1].is_ascii_whitespace()
                             || b"(,=[{;".contains(&bytes[i - 1]))
+                        && character_end != Some(line[..i].trim_end().len())
                         && !operand_before_operator(line[..i].trim_end(), is_local) =>
                     {
                         if let Some((heredoc, consumed)) = heredoc_opener(&line[i..]) {
@@ -1473,12 +1535,16 @@ fn arch_dependency_arguments(code: &str) -> Option<&str> {
     } else {
         arguments
     };
-    let value = arguments.strip_prefix("arch:").or_else(|| {
-        arguments
-            .strip_prefix(":arch")?
-            .trim_start()
-            .strip_prefix("=>")
-    })?;
+    let value = ["arch:", "\"arch\":", "'arch':"]
+        .into_iter()
+        .find_map(|key| arguments.strip_prefix(key))
+        .or_else(|| {
+            [":arch", ":\"arch\"", ":'arch'"]
+                .into_iter()
+                .find_map(|key| arguments.strip_prefix(key))?
+                .trim_start()
+                .strip_prefix("=>")
+        })?;
     let value = value.trim_start();
     let value = if parenthesized {
         value.strip_suffix(')').map_or("", str::trim_end)
@@ -1630,7 +1696,7 @@ impl BlockFrame {
 fn extract_slots(
     source: &str,
     target_version: Option<&str>,
-    version_bump: bool,
+    bind_release_urls: bool,
 ) -> Result<Vec<ShaSlot>> {
     let empty = BlockFrame {
         os: None,
@@ -1662,7 +1728,7 @@ fn extract_slots(
     } in ruby_lines(source)?.0
     {
         let modeled = scopes[scope].2 && brace_depth == 0;
-        if version_bump && modeled && formula_scope == Some(scope) {
+        if bind_release_urls && modeled && formula_scope == Some(scope) {
             version_seen |= version_call && version_value(code).is_some();
             if let Some(value) = code
                 .strip_prefix("BASE")
@@ -1726,7 +1792,7 @@ fn extract_slots(
                 );
             }
             let asset = asset_from_url(raw_url, target_version)?;
-            if version_bump {
+            if bind_release_urls {
                 if raw_url
                     .strip_prefix("#{BASE}/")
                     .is_some_and(|tail| !tail.contains('/'))
@@ -1795,7 +1861,7 @@ fn extract_slots(
                                 _ => None,
                             });
                     }
-                    if version_bump && modeled && matches!(kind, BlockKind::Formula) {
+                    if bind_release_urls && modeled && matches!(kind, BlockKind::Formula) {
                         formula_scope = Some(scope);
                     }
                 }
@@ -1904,9 +1970,10 @@ pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     Ok(slots.into_iter().map(|s| s.asset).collect())
 }
 
-fn check_expected_version(
+fn check_checksum_version(
     current_version: Option<&str>,
     expected_version: Option<&str>,
+    operation: &str,
 ) -> Result<()> {
     if let Some(expected) = expected_version {
         version_tuple(expected)?;
@@ -1917,6 +1984,10 @@ fn check_expected_version(
                 "expected formula version {expected}, found {current}"
             ));
         }
+    } else if current_version.is_some() {
+        return Err(format!(
+            "--expected-version is required for {operation} of a versioned formula"
+        ));
     }
     Ok(())
 }
@@ -1993,8 +2064,8 @@ fn verify_checksums(
     if let Some(version) = current_version {
         version_tuple(version)?;
     }
-    check_expected_version(current_version, expected_version)?;
-    let slots = extract_slots(source, current_version, false)?;
+    check_checksum_version(current_version, expected_version, "--check-shas verification")?;
+    let slots = extract_slots(source, current_version, current_version.is_some())?;
     let resolved = resolve_checksums(&slots, checksums, checksum_map(checksums)?)?;
     for (slot, expected) in slots.iter().zip(resolved) {
         if slot.current_sha != expected {
@@ -2056,13 +2127,9 @@ fn update_with_temp(
             stored
         }
     };
-    if version.is_none() && target_version.is_some() && expected_version.is_none() {
-        return Err(
-            "--expected-version is required for checksum-only updates of a versioned formula"
-                .to_string(),
-        );
+    if version_span.is_none() {
+        check_checksum_version(target_version, expected_version, "checksum-only updates")?;
     }
-    check_expected_version(target_version, expected_version)?;
 
     let slots = extract_slots(&source, target_version, version_span.is_some())?;
 
@@ -3678,6 +3745,36 @@ mod tests {
     }
 
     #[test]
+    fn ruby_character_literals_in_caveats_preserve_formula_declarations() {
+        let original = formula("1.5.5", &two('a', 'b'));
+        for expression in [
+            r#"marker = ?""#,
+            "marker = ?'",
+            r"marker = ?\\",
+            r"marker = ?\n",
+            "marker = ?#; marker",
+            "marker = ?}",
+            r"marker = ?\u{41}",
+            r#"marker = ?\C-""#,
+            "marker = ?é",
+            "marker = ?; /2",
+            r#"marker = true; marker ?"first" : "second""#,
+            r#"(true)?"first" : "second""#,
+            r#"1?"first" : "second""#,
+        ] {
+            let source = original.replace(
+                "  on_linux do",
+                &format!("  def caveats\n    {expression}\n  end\n  on_linux do"),
+            );
+            assert_eq!(
+                verify_formula(&source),
+                Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
     fn unterminated_heredoc_rejects_version_checks_and_updates() {
         let dir = Dir::new("unterminated");
         let original = formula("1.5.5", &two('a', 'b')).replace("  on_linux do", "  <<~MISSING\n  on_linux do");
@@ -3689,15 +3786,19 @@ mod tests {
     }
 
     #[test]
-    fn braced_arch_dependencies_allow_matching_archive_targets() {
+    fn arch_dependencies_allow_matching_archive_targets() {
         let original = formula("1.5.5", &two('a', 'b'));
         for dependency in [
             "depends_on({ arch: :x86_64 })",
             "depends_on({ :arch => :x86_64 })",
+            r#"depends_on :"arch" => :x86_64"#,
+            "depends_on :'arch' => :x86_64",
+            r#"depends_on "arch": :x86_64"#,
+            "depends_on 'arch': :x86_64",
         ] {
             let source = original.replace("    on_intel do\n", &format!("    on_intel do\n      {dependency}\n"));
             assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
-            let dir = Dir::new("braced-arch");
+            let dir = Dir::new("arch-dependency");
             let path = dir.write(&source);
             update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None).unwrap();
             assert_eq!(
@@ -4146,7 +4247,14 @@ mod tests {
             let mac = pair(MAC_ARM, mac);
             let linux = pair(LINUX_INTEL, linux);
             for arguments in [
-                args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"]),
+                args(&[
+                    "busbar.rb",
+                    "--check-shas",
+                    "--checksums",
+                    "SHA256SUMS",
+                    "--expected-version",
+                    "1.5.5",
+                ]),
                 args(&[
                     "busbar.rb",
                     "--verify",
@@ -4188,6 +4296,50 @@ mod tests {
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
         assert!(!dir.0.join(".set-shas.lock").exists());
         assert_eq!(dir.leftovers(), ["SHA256SUMS"]);
+    }
+
+    #[test]
+    fn check_shas_requires_expected_version_for_versioned_formula() {
+        let dir = Dir::new("check-shas-missing-version");
+        let original = formula("1.5.5", &two('a', 'b'));
+        let path = dir.write(&original);
+        dir.write_named(
+            "SHA256SUMS",
+            &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('a'), hex('b')),
+        );
+
+        assert!(matches!(
+            run_in(&dir.0, &args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"])),
+            Err(Failure::Error(message)) if message.contains("--expected-version is required")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        dir.write(&original.replace("  version \"1.5.5\"\n", ""));
+        assert_eq!(
+            run_in(&dir.0, &args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"])),
+            Ok(String::new())
+        );
+    }
+
+    #[test]
+    fn check_shas_rejects_release_base_for_a_different_version() {
+        let dir = Dir::new("check-shas-stale-base");
+        let original = formula("1.5.5", &two('a', 'b')).replace("/v#{version}", "/v1.5.4");
+        let path = dir.write(&original);
+        let arguments = args(&[
+            "busbar.rb",
+            "--check-shas",
+            "--expected-version",
+            "1.5.5",
+            &pair(MAC_ARM, 'a'),
+            &pair(LINUX_INTEL, 'b'),
+        ]);
+
+        assert!(matches!(
+            run_in(&dir.0, &arguments),
+            Err(Failure::Error(message)) if message.contains("requires BASE to use #{version}")
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
