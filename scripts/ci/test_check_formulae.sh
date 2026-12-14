@@ -23,6 +23,15 @@ with_extra_test() {
 }
 
 sh scripts/ci/check_formulae.sh >/dev/null
+unset BUSBAR_SHA256SUMS BUSBAR_ADMIN_SHA256SUMS
+for formula in Formula/busbar.rb core-submission/busbar.rb; do
+  sed "/shell_output/s/\"/'/g" "$formula" > "$tmp/$formula"
+  case "$formula" in
+    Formula/*) reject 'test block must assert the installed busbar version' ;;
+    *) reject 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")' ;;
+  esac
+  cp "$formula" "$tmp/$formula"
+done
 sed 's/^class Busbar </class Busbaar </' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject "expected 'class Busbar < Formula' for busbar.rb"
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"

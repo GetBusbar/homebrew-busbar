@@ -1,5 +1,8 @@
 #!/bin/sh
 # Check Ruby syntax, tap structure, and the archive selected by each platform block.
+# Hermetic CI checks syntax, bindings, and digest uniqueness without fetching release assets.
+# Release publishing can supply verified SHA256SUMS files inside the checkout via
+# BUSBAR_SHA256SUMS and BUSBAR_ADMIN_SHA256SUMS, with set-shas on PATH.
 set -eu
 fail=0
 cr=$(printf '\r')
@@ -59,6 +62,12 @@ EOF
   bumps=$(grep_allow_no_match -Fc 'bump.yml' "$f")
   [ "$bumps" -eq 0 ] || err "$f: references bump.yml"
 done
+if [ "${BUSBAR_SHA256SUMS+x}" = x ]; then
+  set-shas Formula/busbar.rb --check-shas --checksums "$BUSBAR_SHA256SUMS" || err "Formula/busbar.rb: release checksum verification"
+fi
+if [ "${BUSBAR_ADMIN_SHA256SUMS+x}" = x ]; then
+  set-shas Formula/busbar-admin.rb --check-shas --checksums "$BUSBAR_ADMIN_SHA256SUMS" || err "Formula/busbar-admin.rb: release checksum verification"
+fi
 ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 upgrades=$(grep_allow_no_match -o 'brew upgrade[^#]*' README.md)
 targets=$(awk 'NF {print $3}' <<EOF
