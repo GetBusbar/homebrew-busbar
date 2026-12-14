@@ -8,14 +8,57 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use ci_checks::{run_in, verify_formula, Failure};
+use ci_checks::{run_in, verify_formula, Failure, USAGE};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{}", name));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn set_shas_reports_exact_exit_codes_and_output() {
+    let work = scratch("cli-exit-codes");
+    fs::write(
+        work.join("formula.rb"),
+        "class Example < Formula\n  version \"1.5.5\"\nend\n",
+    )
+    .unwrap();
+    fs::write(work.join("no-version.rb"), "class Example < Formula\nend\n").unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_set-shas"))
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let success = run(&["formula.rb", "--check-version", "1.5.6"]);
+    let usage = run(&[]);
+    let failure = run(&["no-version.rb", "--check-version", "1.5.6"]);
+    fs::remove_dir_all(&work).unwrap();
+
+    assert_eq!(success.status.code(), Some(0));
+    assert_eq!(success.stdout.as_slice(), b"newer\n");
+    assert!(success.stderr.is_empty());
+
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    assert_eq!(
+        usage.stderr,
+        format!("{USAGE}\nset-shas: error: the following argument is required: formula\n")
+            .into_bytes()
+    );
+
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    assert_eq!(
+        failure.stderr.as_slice(),
+        b"expected exactly one explicit formula version\n"
+    );
 }
 
 #[test]

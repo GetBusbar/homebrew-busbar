@@ -143,24 +143,36 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
     role = "other"
     if (parent == "root") {
         if (key == "default") {
-            default_timeout = 0
             role = "default"
         }
-        else if (key !~ /^\./ && key !~ /^(include|stages|types|variables|workflow|spec|image|services|cache|before_script|after_script)$/) {
+        else if (key !~ /^(include|stages|types|variables|workflow|spec|image|services|cache|before_script|after_script)$/) {
             job = key
             jobs[job] = FNR
             role = "job"
             job_timeout[job] = 0
-            # An unresolved job alias may supply its own timeout or inherit setting.
-            disables_default[job] = value ~ /^\*/ || tagged
+            parent_count[job] = 0
+            delete job_disables_default[job]
+            if (value ~ /^\*/ || tagged) job_disables_default[job] = 1
         }
+    } else if (parent == "job" && key == "extends") {
+        parent_count[job] = 0
+        if (tagged || key_tagged) fail("extends must name literal jobs or templates")
+        else if (value ~ /^\[/) {
+            flow_list(substr(value,2), "extends")
+            if (in_flow && list_flow) fail("incomplete flow extends")
+        } else if (value == "" && !in_flow) {
+            extends_indent = indent
+        } else extends_item(value)
+        return
     } else if (parent == "job" && key == "inherit") {
         role = "inherit"
-        if (value ~ /^\*/ || tagged || key_tagged) disables_default[job] = 1
+        delete job_disables_default[job]
+        if (value ~ /^\*/ || value ~ /^(false|False|FALSE)$/ || tagged || key_tagged)
+            job_disables_default[job] = 1
     } else if (parent == "inherit" && key == "default") {
-        disables_default[job] = value !~ /^(true|True|TRUE)$/ || tagged || key_tagged
+        job_disables_default[job] = value !~ /^(true|True|TRUE)$/ || tagged || key_tagged
         if (value ~ /^\[/ && !tagged && !key_tagged) {
-            flow_list(substr(value,2), 1)
+            flow_list(substr(value,2), "inherit.default")
             if (in_flow && list_flow) fail("incomplete flow inherit.default")
         } else if (value == "" && !in_flow && !tagged && !key_tagged) {
             inherit_list_indent = indent
@@ -181,12 +193,11 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
     }
     if (policy && key == "timeout") {
         if (parent == "job") job_timeout[job] = 1
-        else if (parent == "default") default_timeout = 1
         if (value == "" && !in_flow) timeout_indent = indent
         else timeout(value)
     } else if (policy && key == "tags") {
         if (substr(value,1,1) == "[") {
-            flow_list(substr(value,2), 0)
+            flow_list(substr(value,2), "tags")
             if (in_flow && list_flow) fail("incomplete flow tags")
         } else if (value == "" && !in_flow) {
             tag_indent = indent
@@ -218,17 +229,27 @@ function reject_multiline_quote(s,    newline) {
 }
 function inherit_item(s) {
     s = properties(trim(s))
-    if (!tagged && scalar(s) == "timeout") disables_default[job] = 0
+    if (!tagged && scalar(s) == "timeout") job_disables_default[job] = 0
 }
-function flow_list(s, inheritance,    n,c,item) {
+function extends_item(s,    name) {
+    s = properties(trim(s))
+    name = scalar(s)
+    if (tagged || s ~ /^[*>{|\[]/ || name == "" || starts_quoted_scalar(s))
+        fail("extends must name literal jobs or templates")
+    else parent_name[job, ++parent_count[job]] = name
+}
+function flow_list(s, role,    n,c,item) {
     list_flow = 1
-    list_inheritance = inheritance
+    list_role = role
     while ((n = delimiter(s, ",]"))) {
         c = substr(s,n,1)
         item = trim(list_buffer " " substr(s,1,n-1))
         list_buffer = ""
-        if (inheritance) inherit_item(item)
-        else if (item != "" || c == ",") tag_item(item)
+        if (role == "inherit.default") inherit_item(item)
+        else if (item != "" || c == ",") {
+            if (role == "extends") extends_item(item)
+            else tag_item(item)
+        }
         s = substr(s,n+1)
         if (c == "]") {
             list_flow = 0
@@ -238,6 +259,32 @@ function flow_list(s, inheritance,    n,c,item) {
     list_buffer = trim(list_buffer " " s)
     if (reject_multiline_quote(properties(list_buffer))) list_flow = 0
     return ""
+}
+function job_error(name, message) {
+    print FILENAME ":" jobs[name] ": job " name " " message
+    failed = 1
+}
+function resolve(name,    i,base) {
+    if (resolution[name] == "done") return
+    if (resolution[name] == "visiting") {
+        job_error(name, "has an extends cycle")
+        return
+    }
+    resolution[name] = "visiting"
+    # GitLab merges parents in order, then applies the child keys.
+    for (i = 1; i <= parent_count[name]; i++) {
+        base = parent_name[name, i]
+        if (!(base in jobs)) {
+            job_error(name, "extends unknown job or template " base)
+            continue
+        }
+        resolve(base)
+        if (effective_timeout[base]) effective_timeout[name] = 1
+        if (base in disables_default) disables_default[name] = disables_default[base]
+    }
+    if (job_timeout[name]) effective_timeout[name] = 1
+    if (name in job_disables_default) disables_default[name] = job_disables_default[name]
+    resolution[name] = "done"
 }
 # Split flow mappings at their own commas, keeping nested collections intact.
 function flow_map(s, in_variables, parent,    i,n,c,depth,start,count,entries,j) {
@@ -265,7 +312,7 @@ BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
     tag_indent = timeout_indent = block_indent = variables_indent = -1
-    inherit_list_indent = -1
+    inherit_list_indent = extends_indent = -1
     block_depth = 0
     block_role[0] = "root"
 }
@@ -283,7 +330,7 @@ BEGIN {
         block_indent = -1
     }
     if (list_flow) {
-        flow_list(s, list_inheritance)
+        flow_list(s, list_role)
         next
     }
     if (map_buffer != "") {
@@ -293,6 +340,19 @@ BEGIN {
         next
     }
     if (explicit_mapping(s)) next
+    if (extends_indent >= 0) {
+        if (indent >= extends_indent && s ~ /^-[[:space:]]/) {
+            extends_item(substr(s,2))
+            next
+        }
+        if (indent > extends_indent && s ~ /^\[/) {
+            extends_indent = -1
+            flow_list(substr(s,2), "extends")
+            next
+        }
+        if (!parent_count[job]) fail("missing extends value")
+        extends_indent = -1
+    }
     if (inherit_list_indent >= 0) {
         if (indent >= inherit_list_indent && s ~ /^-[[:space:]]/) {
             inherit_item(substr(s,2))
@@ -300,7 +360,7 @@ BEGIN {
         }
         if (indent > inherit_list_indent && s ~ /^\[/) {
             inherit_list_indent = -1
-            flow_list(substr(s,2), 1)
+            flow_list(substr(s,2), "inherit.default")
             next
         }
         inherit_list_indent = -1
@@ -327,7 +387,7 @@ BEGIN {
         if (tagged) fail("explicit YAML tags are not allowed on tags")
         if (substr(value,1,1) == "[") {
             tag_indent = -1
-            flow_list(substr(value,2), 0)
+            flow_list(substr(value,2), "tags")
             next
         }
     }
@@ -359,17 +419,16 @@ BEGIN {
     } else mapping(s, indent, 0, variables_indent >= 0, parent)
 }
 END {
-    if (list_flow) fail(list_inheritance ? "unterminated flow inherit.default" : "unterminated flow tags")
+    if (list_flow) fail("unterminated flow " list_role)
     if (map_buffer != "") fail("unterminated flow mapping")
     if (scalar_quote != "") fail("unterminated quoted scalar")
     if (tag_indent >= 0 && !block_tags) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")
-    for (job in jobs) {
-        if (!job_timeout[job] && (!default_timeout || disables_default[job])) {
-            print FILENAME ":" jobs[job] ": job " job " requires an explicit or inherited timeout of at least 3h"
-            failed = 1
-        }
-    }
+    if (extends_indent >= 0 && !parent_count[job]) fail("missing extends value")
+    for (job in jobs) resolve(job)
+    for (job in jobs)
+        if (job !~ /^\./ && !effective_timeout[job])
+            job_error(job, "requires an explicit or inherited timeout of at least 3h")
     exit failed ? 1 : 0
 }
 ' "${1:-.gitlab-ci.yml}" >&2
