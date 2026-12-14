@@ -2661,7 +2661,7 @@ mod tests {
         ] {
             let source = original.replace(".freeze\n", &format!(".freeze\n  {mutation}\n"));
             assert!(verify_formula(&source).unwrap_err().contains("single BASE assignment"));
-            assert!(extract_slots(&source, Some("1.0.0"), true)
+            assert!(extract_slots(&source, Some("1.0.0"), true, None)
                 .unwrap_err()
                 .contains("single BASE assignment"));
         }
