@@ -1889,10 +1889,11 @@ fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
         });
     }
     if let Err(e) = write_res {
+        // ruby -c stops reading stdin at __END__ and exits 0; BrokenPipe is expected
+        // when a large data section follows __END__.
         if e.kind() != std::io::ErrorKind::BrokenPipe {
             return Err(format!("failed to feed formula to ruby -c: {e}"));
         }
-        return Err("ruby -c closed stdin before reading the full formula".to_string());
     }
     Ok(())
 }
@@ -5216,5 +5217,15 @@ mod tests {
         }
         noisy.push_str("end\n");
         check_ruby_syntax(noisy.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn check_ruby_syntax_accepts_large_data_section_after_end_marker() {
+        let mut formula = String::with_capacity(280_000);
+        formula.push_str("class LargeData < Formula\n  def install\n    bin.install \"busbar\"\n  end\nend\n__END__\n");
+        for _ in 0..4096 {
+            formula.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        }
+        check_ruby_syntax(formula.as_bytes()).unwrap();
     }
 }
