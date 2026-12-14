@@ -633,8 +633,8 @@ begin
   dependencies = {}
   source_lines = source.lines
   declarations(tree, "depends_on").each do |node|
-    verify_single_line_dependency(node, source_lines) if release_repo
     requirements = dependency(node)
+    verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
   version, version_index = verify_version(statements, release_repo, source)
