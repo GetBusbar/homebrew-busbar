@@ -129,7 +129,7 @@ fn version_value(code: &str) -> Option<(usize, usize)> {
     let rest = quoted.strip_prefix('"')?;
     let start = code.len() - rest.len();
     let end = rest.find('"')?;
-    if end == 0 || end + 1 != rest.len() {
+    if end == 0 || !rest[end + 1..].bytes().all(|b| matches!(b, b' ' | b'\t' | b';')) {
         return None;
     }
     Some((start, start + end))
@@ -2323,7 +2323,7 @@ fn update_with_temp(
         .map(String::as_str)
         .eq(current.iter().copied())
     {
-        return Ok(());
+        return formula.sync_parent();
     }
 
     let mut next_slot = slots.iter().zip(resolved.iter()).peekable();
@@ -2604,15 +2604,21 @@ mod tests {
 
     impl Dir {
         fn new(name: &str) -> Dir {
-            let dir = std::env::temp_dir().join(format!(
-                "set-shas-{}-{}-{}",
-                name,
-                std::process::id(),
-                COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
+            let root = std::env::temp_dir();
+            fs::create_dir_all(&root).unwrap();
+            loop {
+                let dir = root.join(format!(
+                    "set-shas-{}-{}-{}",
+                    name,
+                    std::process::id(),
+                    COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
+                ));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Dir(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("could not create {}: {error}", dir.display()),
+                }
+            }
         }
 
         fn write(&self, contents: &str) -> PathBuf {
@@ -4793,7 +4799,8 @@ mod tests {
     fn tab_delimited_formula_class_recognizes_version_and_targets() {
         let dir = Dir::new("tab-class");
         let source = include_str!("../tests/golden/6c97aa5/after.rb")
-            .replacen("class Busbar < Formula", "class\tBusbar < Formula", 1);
+            .replacen("class Busbar < Formula", "class\tBusbar < Formula", 1)
+            .replacen("version \"1.5.5\"", "version \"1.5.5\";", 1);
         assert_eq!(formula_version(&source).unwrap(), Some("1.5.5"));
         verify_formula(&source).unwrap();
 

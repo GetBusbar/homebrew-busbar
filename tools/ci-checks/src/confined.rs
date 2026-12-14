@@ -270,6 +270,10 @@ impl Confined {
             }
             return Err(original);
         }
+        self.sync_parent()
+    }
+
+    pub(crate) fn sync_parent(&self) -> Result<()> {
         self.parent.sync_all().map_err(|e| {
             format!(
                 "{}: failed to sync parent directory after atomic rename (replacement is visible, durability unconfirmed): {e}",

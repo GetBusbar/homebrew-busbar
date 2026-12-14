@@ -191,6 +191,16 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, ta
   statements.each do |node|
     next if node == [:void_stmt]
 
+    if (child = platform_scope(node))
+      raise "url is missing a following valid sha256" if pending
+
+      platform, body = child
+      verify_scope(body, version, assets, validated_urls, validated_shas,
+                   selected_targets(targets, platform), supported)
+      next
+    end
+    raise "possible exit in formula scope" if may_exit?(node)
+
     args = command(node, "sha256")
     if pending
       parts = args && string_parts(args)
@@ -216,10 +226,6 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, ta
     elsif (args = command(node, "url"))
       pending = archive(args, version)
       validated_urls << node
-    elsif (child = platform_scope(node))
-      platform, body = child
-      verify_scope(body, version, assets, validated_urls, validated_shas,
-                   selected_targets(targets, platform), supported)
     end
   end
   raise "url is missing a following valid sha256" if pending
@@ -688,6 +694,9 @@ begin
     verify_source_build_dependency(statements)
     verify_source_install(statements)
     verify_source_test(statements)
+    statements.each do |node|
+      raise "possible exit in formula scope" if may_exit?(node)
+    end
   end
 rescue RuntimeError, SystemCallError => e
   warn "FAIL: #{path}: #{e.message}"

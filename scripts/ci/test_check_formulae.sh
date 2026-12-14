@@ -519,6 +519,13 @@ awk '
   /assert_match/ { print "  rescue\n    raise \"boom\"\n  else\n    raise \"boom\"" }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'test block must not use rescue, else, or ensure clauses'
+awk '
+  { print }
+  /^  on_macos do/ { print "    raise \"debug stop\"" }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'possible exit in formula scope'
+sed 's/^  version "1.5.5"$/  version "1.5.5";/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 sed '/system "cargo", "install"/s/$/, "--root", "wrong-dir"/' \
