@@ -207,11 +207,9 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
     } else if (value ~ /^[|>][0-9+-]*$/ && !in_flow) {
         block_indent = indent
     } else if (substr(value,1,1) == "{") {
-        if (!flow_map(substr(value,2), in_variables, role) && !in_flow) {
-            map_buffer = substr(value,2) "\n"
-            map_in_variables = in_variables
-            map_role = role
-        }
+        if (in_flow) {
+            if (value == "{") push_flow_map(in_variables, role)
+        } else start_flow_map(substr(value,2), in_variables, role)
     } else if (!in_flow && starts_quoted_scalar(value)) {
         scalar_quote = substr(value,1,1)
     }
@@ -286,27 +284,77 @@ function resolve(name,    i,base) {
     if (name in job_disables_default) disables_default[name] = job_disables_default[name]
     resolution[name] = "done"
 }
-# Split flow mappings at their own commas, keeping nested collections intact.
-function flow_map(s, in_variables, parent,    i,n,c,depth,start,count,entries,j) {
-    depth = 0
+function push_flow_map(in_variables, parent) {
+    flow_level++
+    map_variables[flow_level] = in_variables
+    map_parent[flow_level] = parent
+    map_entry[flow_level] = ""
+    map_depth[flow_level] = 0
+    map_value[flow_level] = 0
+    map_quoted_scalar[flow_level] = 0
+}
+function start_flow_map(s, in_variables, parent) {
+    push_flow_map(in_variables, parent)
+    flow_map(s)
+}
+# Scan nested mappings in place so a large multiline child never needs to be
+# buffered and scanned again as part of its parent entry.
+function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
     start = 1
-    for (i = 1; i <= length(s);) {
-        n = delimiter(substr(s,i), "[{]},")
-        if (!n) break
-        i += n-1
+    size = length(s)
+    for (i = 1; i <= size; i++) {
+        level = flow_level
         c = substr(s,i,1)
-        if ((c == "," || c == "}") && depth == 0) {
-            entries[++count] = trim(substr(s,start,i-start))
-            if (c == "}") {
-                for (j = 1; j <= count; j++) mapping(entries[j], 0, 1, in_variables, parent)
-                return 1
+        previous = i == 1 ? "" : substr(s,i-1,1)
+        nextc = substr(s,i+1,1)
+        if (flow_quote != "") {
+            if (flow_quote == dq && c == "\\") i++
+            else if (c == flow_quote) {
+                if (flow_quote == sq && nextc == sq) i++
+                else flow_quote = ""
             }
+        } else if (flow_opaque != "") {
+            if (c == flow_opaque) flow_opaque = ""
+        } else if (c == "#" && (i == 1 || previous ~ /[[:space:]]/)) {
+            break
+        } else if ((c == sq || c == dq) &&
+                   (i == 1 || previous ~ /[[:space:]]/ || index("[{,:", previous))) {
+            flow_quote = c
+        } else if ((c == "$" && nextc == "{") || (c == "!" && nextc == "<")) {
+            flow_opaque = c == "$" ? "}" : ">"
+            i++
+        } else if (c == ":" && !map_depth[level]) {
+            map_value[level] = 1
+        } else if (c == "{" && !map_depth[level]) {
+            entry = trim(map_entry[level] substr(s,start,i-start+1))
+            n = delimiter(entry, ":")
+            if (n && properties(trim(substr(entry,n+1))) == "{") {
+                mapping(entry, 0, 1, map_variables[level], map_parent[level])
+                if (flow_level > level) {
+                    map_entry[level] = ""
+                    start = i+1
+                    continue
+                }
+            }
+            map_depth[level]++
+        } else if ((c == "," || c == "}") && !map_depth[level]) {
+            entry = trim(map_entry[level] substr(s,start,i-start))
+            if (map_quoted_scalar[level]) entry = map_entry[level]
+            map_entry[level] = ""
+            map_value[level] = map_quoted_scalar[level] = 0
+            mapping(entry, 0, 1, map_variables[level], map_parent[level])
+            if (c == "}" && --flow_level == 0) return
             start = i+1
-        } else if (c == "[" || c == "{") depth++
-        else if (c == "]" || c == "}") depth--
-        i++
+        } else if (c == "[" || c == "{") map_depth[level]++
+        else if (c == "]" || c == "}") map_depth[level]--
     }
-    return 0
+    if (!map_quoted_scalar[flow_level]) {
+        map_entry[flow_level] = map_entry[flow_level] substr(s,start,i-start) "\n"
+        # Policy fields reject multiline quoted scalars using the first line.
+        # For other fields the rest of the quoted value has no policy effect.
+        if (flow_quote != "" && !map_depth[flow_level] && map_value[flow_level])
+            map_quoted_scalar[flow_level] = 1
+    }
 }
 BEGIN {
     sq = sprintf("%c",39)
@@ -321,6 +369,10 @@ BEGIN {
         if (quoted(scalar_quote $0)) scalar_quote = ""
         next
     }
+    if (flow_level) {
+        flow_map($0)
+        next
+    }
     match($0,/^ */)
     indent = RLENGTH
     s = trim(uncomment($0))
@@ -333,12 +385,6 @@ BEGIN {
         flow_list(s, list_role)
         next
     }
-    if (map_buffer != "") {
-        map_buffer = map_buffer s
-        if (flow_map(map_buffer, map_in_variables, map_role)) map_buffer = ""
-        else map_buffer = map_buffer "\n"
-        next
-    }
     if (explicit_mapping(s)) next
     if (extends_indent >= 0) {
         if (indent >= extends_indent && s ~ /^-[[:space:]]/) {
@@ -348,6 +394,11 @@ BEGIN {
         if (indent > extends_indent && s ~ /^\[/) {
             extends_indent = -1
             flow_list(substr(s,2), "extends")
+            next
+        }
+        if (indent > extends_indent && !parent_count[job]) {
+            extends_indent = -1
+            extends_item(s)
             next
         }
         if (!parent_count[job]) fail("missing extends value")
@@ -411,16 +462,12 @@ BEGIN {
         }
     }
     if (substr(s,1,1) == "{") {
-        if (!flow_map(substr(s,2), variables_indent >= 0, parent)) {
-            map_buffer = substr(s,2) "\n"
-            map_in_variables = variables_indent >= 0
-            map_role = parent
-        }
+        start_flow_map(substr(s,2), variables_indent >= 0, parent)
     } else mapping(s, indent, 0, variables_indent >= 0, parent)
 }
 END {
     if (list_flow) fail("unterminated flow " list_role)
-    if (map_buffer != "") fail("unterminated flow mapping")
+    if (flow_level) fail("unterminated flow mapping")
     if (scalar_quote != "") fail("unterminated quoted scalar")
     if (tag_indent >= 0 && !block_tags) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")

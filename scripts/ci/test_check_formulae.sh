@@ -49,6 +49,39 @@ awk '
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'does not match enclosing platform'
 
+awk '
+  /url.*aarch64-apple-darwin/ { print "      on_ventura do"; wrapped = 1 }
+  { print }
+  wrapped && /sha256 / { print "      end"; wrapped = 0 }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'unvalidated url declarations outside modeled platform blocks'
+
+sed 's/^  version ".*"/  version "01.5.5"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'expected a stable release version MAJOR.MINOR.PATCH'
+
+sed 's/bin.install "busbar"/bin.install "bubsar"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'def install must call bin.install "busbar"'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'def install must call system "cargo", "install", *std_cargo_args'
+cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
+
+awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \
+  Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'incorrect platform archive set'
+
+awk '
+  { print }
+  /url.*aarch64-apple-darwin/ { url = $0; duplicate = 1 }
+  duplicate && /sha256 / {
+    print url
+    gsub(/[0-9a-f]"/, "0\"")
+    print
+    duplicate = 0
+  }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'duplicate archive URL'
+
 sed '/^  version /d' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected exactly one version line, got 0'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"

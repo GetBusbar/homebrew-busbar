@@ -13,7 +13,24 @@ reject() {
 }
 
 sh "$checker" .gitlab-ci.yml
-grep -Fq 'changes: [Formula/*.rb, tools/ci-checks/**/*, scripts/ci/**/*, .gitlab-ci.yml]' .gitlab-ci.yml
+awk '
+  /^[[:space:]]*#/ { next }
+  /^[^[:space:]]/ { job = /^ci-checks:[[:space:]]*$/; rules = mr = 0 }
+  job && /^  [^[:space:]]/ { rules = /^  rules:[[:space:]]*$/; mr = 0 }
+  rules && /^    - / {
+      quote = sprintf("%c", 39)
+      condition = "    - if: " quote "$CI_PIPELINE_SOURCE == \"merge_request_event\"" quote
+      mr = index($0, condition) == 1 && substr($0, length(condition) + 1) ~ /^[[:space:]]*(#.*)?$/
+  }
+  mr && /^      changes: *\[[^]]*\][[:space:]]*(#.*)?$/ {
+      list = $0
+      sub(/^[^[]*\[/, "", list)
+      sub(/\].*$/, "", list)
+      n = split(list, paths, /[[:space:]]*,[[:space:]]*/)
+      for (i = 1; i <= n; i++) if (paths[i] == "scripts/ci/**/*") found = 1
+  }
+  END { exit !found }
+' .gitlab-ci.yml
 awk '
   /^ci-pool-tags:/ { job = 1; next }
   /^[^[:space:]]/ { job = 0 }
@@ -224,6 +241,10 @@ flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
 inherited:
   extends: .template
   script: echo ok
+inherited-scalar:
+  extends:
+    .template
+  script: echo ok
 inherit-all: {extends: [.opt-out, .template], inherit: {default: true}}
 flow-whitelist: {extends: .chain, inherit: {default: [retry, "timeout"]}}
 block-whitelist:
@@ -238,6 +259,14 @@ multiline-whitelist:
   inherit:
     default: [retry,
               timeout]
+multiline-flow: {
+  extends: .template,
+  script: don't panic,
+  variables: {
+    MESSAGE: "a comma, a brace }, and a hash # inside a string",
+    timeout: 30m # This variable has no effect on job timeout.
+  }
+}
 explicit-override: {inherit: {default: false}, timeout: 4h}
 mirror:
   tags: ["native-protected",
