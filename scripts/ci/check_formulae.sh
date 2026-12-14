@@ -40,11 +40,12 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   normalized=$(sed "s/$cr\$//" "$f")
   urls=$(count_formula_lines '^[[:space:]]*url ')
   shas=$(count_formula_lines '^[[:space:]]*sha256 ')
-  good=$(count_formula_lines '^[[:space:]]*sha256 "[0-9a-f]{64}"$')
+  good=$(count_formula_lines '^[[:space:]]*sha256 "[0-9a-f]{64}"[[:space:]]*$')
   [ "$urls" -gt 0 ] && [ "$urls" -eq "$shas" ] && [ "$shas" -eq "$good" ] || err "$f: url/sha256 mismatch or malformed ($urls/$shas/$good)"
   duplicates=$(awk '
     /^[[:space:]]*sha256 / {
       sub(/^[[:space:]]+/, "")
+      sub(/[[:space:]]+$/, "")
       if (seen[$0]++) print
     }
   ' <<EOF
