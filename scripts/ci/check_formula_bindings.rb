@@ -319,13 +319,8 @@ def source_test_matcher?(matcher, previous)
     matcher = previous[2]
   end
 
-  actual = without_token_positions(matcher)
-  [
-    %q{/\Abusbar #{Regexp.escape(version.to_s)}\b/},
-    %q{/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/},
-    %q{version.head? ? /\Abusbar / : /\Abusbar #{Regexp.escape(version.to_s)}\b/},
-    %q{version.head? ? /\Abusbar / : /\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/}
-  ].any? { |pattern| actual == without_token_positions(Ripper.sexp(pattern).dig(1, 0)) }
+  pattern = %q{version.head? ? /\Abusbar / : /\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/}
+  without_token_positions(matcher) == without_token_positions(Ripper.sexp(pattern).dig(1, 0))
 end
 
 def verify_source_test(statements)
