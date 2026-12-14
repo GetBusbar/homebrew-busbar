@@ -237,11 +237,34 @@ pub(crate) struct Root {
 
 impl Root {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let directory = File::options()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_CLOEXEC)
-            .open(path)
-            .map_err(|e| format!("cannot open working directory {}: {e}", path.display()))?;
+        let io = |e| format!("cannot open working directory {}: {e}", path.display());
+        let directory = if path == Path::new(".") {
+            File::options()
+                .read(true)
+                .custom_flags(O_DIRECTORY | O_CLOEXEC)
+                .open(".")
+                .map_err(io)?
+        } else {
+            let canonical = fs::canonicalize(path).map_err(io)?;
+            let mut dir = File::options()
+                .read(true)
+                .custom_flags(O_DIRECTORY | O_CLOEXEC)
+                .open("/")
+                .map_err(io)?;
+            let mut components = canonical.components().peekable();
+            while let Some(component) = components.next() {
+                if let Component::Normal(name) = component {
+                    let name = component_name(name).map_err(io)?;
+                    let flags = if components.peek().is_some() {
+                        ANCESTOR_OPEN
+                    } else {
+                        O_RDONLY | O_DIRECTORY
+                    };
+                    dir = open_at(&dir, &name, flags).map_err(io)?;
+                }
+            }
+            dir
+        };
         Ok(Self {
             directory,
             path: path.to_owned(),
