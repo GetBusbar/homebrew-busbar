@@ -109,6 +109,8 @@ awk '
 sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'source formula test block must call version.head?'
+sed '/^    assert_match /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \
