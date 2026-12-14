@@ -638,8 +638,9 @@ begin
   tree = Ripper.sexp(source)
   raise "could not parse Ruby" unless tree
 
-  formulae = tree[1].select { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
-  raise "expected exactly one formula class" unless formulae.size == 1
+  top_level = tree[1].reject { |node| node == [:void_stmt] }
+  formulae = top_level.select { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
+  raise "expected exactly one formula class" unless formulae.size == 1 && top_level.size == 1
 
   statements = checked_body(formulae.first[3], "formula class body")
   binary = File.basename(path, ".rb")
