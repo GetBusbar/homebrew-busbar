@@ -419,13 +419,14 @@ struct CodeLine<'a> {
     code: &'a str,
     brace_depth: usize,
     events: Vec<BlockEvent>,
-    inline_url: bool,
+    inline_declaration: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
 enum BlockKind {
     Formula,
     Platform(BlockFrame),
+    LexicalScope,
     Other,
 }
 
@@ -510,7 +511,11 @@ fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)>
     ))
 }
 
-fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
+fn identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '?')
+}
+
+fn regex_opener(prefix: &str, tail: &[u8], locals: &BTreeSet<&str>) -> bool {
     if tail.first() == Some(&b'=') {
         return false;
     }
@@ -526,14 +531,15 @@ fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
         return false;
     }
     let token = before
-        .rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '?')))
+        .rsplit(|c: char| !identifier_char(c))
         .next()
         .unwrap_or("");
-    // Numeric literals (including the final component of a float), sigiled
-    // variables and character literals are operands in this position.
+    // Numeric and character literals, sigiled variables, and known local
+    // variables are operands in this position.
     if token.as_bytes().first().is_some_and(u8::is_ascii_digit)
         || token.starts_with(['@', '$'])
         || token.strip_prefix('?').is_some_and(|value| value.chars().count() == 1)
+        || (locals.contains(token) && !before[..before.len() - token.len()].ends_with(['.', ':']))
     {
         return false;
     }
@@ -549,6 +555,31 @@ fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
     before.len() < prefix.len() && tail.first().is_some_and(|b| !b.is_ascii_whitespace())
 }
 
+fn assignment_local(lhs: &str) -> Option<&str> {
+    let lhs = lhs.trim_end();
+    let name = lhs.rsplit(|c: char| !identifier_char(c)).next()?;
+    let before = &lhs[..lhs.len() - name.len()];
+    if name.starts_with(|c: char| c.is_lowercase() || c == '_')
+        && !name.ends_with('?')
+        && !before.trim_end().ends_with(['.', ':'])
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn inline_formula_declaration(code: &str) -> Option<&'static str> {
+    for name in ["url", "sha256"] {
+        if code.strip_prefix(name).is_some_and(|tail| {
+            tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
+        }) {
+            return Some(name);
+        }
+    }
+    depends_on_arch(code).map(|_| "architecture dependency")
+}
+
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
 // Carry literal state across lines so their contents cannot supply declarations.
 fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
@@ -559,6 +590,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
     let mut brace_depth = 0usize;
+    let mut local_scopes = vec![BTreeSet::new()];
+    let mut lexical_blocks = Vec::new();
     for (index, (start, raw_line)) in lines(source).enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
@@ -598,7 +631,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut has_expression_opener = false;
         let mut endless_body_start = None;
         let mut resumed_at = None;
-        let mut inline_url = false;
+        let mut inline_declaration = None;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
@@ -652,22 +685,25 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         separators.push(i);
                     }
-                    b'=' if paren_depth == 0 && endless_body_start.is_none() => {
-                        if let Some(header) = def_header {
+                    b'=' if !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
+                        if let Some(header) = def_header.filter(|_| {
+                            paren_depth == 0 && endless_body_start.is_none()
+                        }) {
                             let header = &header[..i - (line.len() - header.len())];
                             let method = header.split('(').next().unwrap_or("").trim();
                             if method.split_ascii_whitespace().count() == 1
                                 && separators.is_empty()
                                 && matches!(bytes[i - 1], b' ' | b'\t' | b')')
-                                && !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~'))
                             {
                                 endless_body_start = Some(i + 1);
                             }
+                        } else if let Some(name) = assignment_local(&line[..i]) {
+                            local_scopes.last_mut().unwrap().insert(name);
                         }
                     }
                     b'{' => brace_depth += 1,
                     b'}' => brace_depth = brace_depth.saturating_sub(1),
-                    b'/' if regex_opener(&line[..i], &bytes[i + 1..]) => {
+                    b'/' if regex_opener(&line[..i], &bytes[i + 1..], local_scopes.last().unwrap()) => {
                         regex_class = Some(false);
                     }
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
@@ -692,16 +728,14 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             continue;
                         }
                     }
-                    b'u' if i != first_token
+                    b'u' | b's' | b'd' if i != first_token
                         && i > 0
                         && (bytes[i - 1].is_ascii_whitespace()
                             || b";{(".contains(&bytes[i - 1])
                             || line[..i].ends_with("self."))
-                        && line[i..].strip_prefix("url").is_some_and(|tail| {
-                            tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
-                        }) =>
+                        && inline_formula_declaration(&line[i..]).is_some() =>
                     {
-                        inline_url = true;
+                        inline_declaration = inline_formula_declaration(&line[i..]);
                     }
                     b'i' | b'u' | b'c' | b'b' if expression_opener(&line[..i], &line[i..]) => {
                         block_keywords.push((i, BlockKeyword::Expression));
@@ -740,6 +774,22 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 0
             });
             let events = block_events(&line[..end], body_start, &separators, &block_keywords);
+            for event in &events {
+                match event {
+                    BlockEvent::Open(kind) => {
+                        let lexical = matches!(kind, BlockKind::Formula | BlockKind::LexicalScope);
+                        lexical_blocks.push(lexical);
+                        if lexical {
+                            local_scopes.push(BTreeSet::new());
+                        }
+                    }
+                    BlockEvent::Close => {
+                        if lexical_blocks.pop() == Some(true) {
+                            local_scopes.pop();
+                        }
+                    }
+                }
+            }
             result.push(CodeLine {
                 index,
                 start,
@@ -747,7 +797,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 code,
                 brace_depth: line_brace_depth,
                 events,
-                inline_url,
+                inline_declaration,
             });
         }
     }
@@ -855,6 +905,8 @@ fn block_events(
         {
             events.push(BlockEvent::Open(if is_formula_class(statement) {
                 BlockKind::Formula
+            } else if matches!(first, "class" | "module" | "def") {
+                BlockKind::LexicalScope
             } else {
                 BlockKind::Other
             }));
@@ -889,13 +941,12 @@ fn block_events(
 
 fn depends_on_arch(code: &str) -> Option<TargetArch> {
     let rest = code.strip_prefix("depends_on")?.trim_start();
+    let rest = rest.strip_prefix('(').map_or(rest, str::trim_start);
     let rest = rest.strip_prefix("arch:")?.trim_start();
-    if rest == ":x86_64" || rest.starts_with(":x86_64,") || rest.starts_with(":x86_64 ") {
-        Some(TargetArch::X86_64)
-    } else if rest == ":arm64" || rest.starts_with(":arm64,") || rest.starts_with(":arm64 ") {
-        Some(TargetArch::Arm64)
-    } else {
-        None
+    match rest.split([',', ' ', '\t', ')', '}', ';']).next()? {
+        ":x86_64" => Some(TargetArch::X86_64),
+        ":arm64" => Some(TargetArch::Arm64),
+        _ => None,
     }
 }
 
@@ -973,7 +1024,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     };
     let mut scopes = vec![(0, empty, false)];
     let mut scope = 0;
-    let mut pending_url: Option<String> = None;
+    let mut pending_url: Option<(String, usize)> = None;
     let mut slots: Vec<ShaSlot> = Vec::new();
     let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
@@ -984,23 +1035,31 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
         code,
         brace_depth,
         events,
-        inline_url,
+        inline_declaration,
         ..
     } in ruby_lines(source)?.0
     {
-        if inline_url {
-            return Err(
-                "url declaration must be on its own line inside a modeled platform block"
-                    .to_string(),
-            );
+        let modeled = scopes[scope].2 && brace_depth == 0;
+        if let Some(name) = inline_declaration {
+            return Err(format!(
+                "{name} declaration must be on its own line inside a modeled platform block"
+            ));
         }
         if let Some(parsed) = sha_line(line) {
+            if !modeled {
+                return Err(
+                    "sha256 declaration is outside modeled formula platform blocks".to_string()
+                );
+            }
             let sha_offset = parsed.ok_or_else(|| {
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
             })?;
-            let asset = pending_url
+            let (asset, url_scope) = pending_url
                 .take()
                 .ok_or_else(|| "sha256 line is not preceded by a url declaration".to_string())?;
+            if scope != url_scope {
+                return Err("sha256 declaration must share the url's platform scope".to_string());
+            }
             if !seen_assets.insert(asset.clone()) {
                 return Err(format!("duplicate archive url in formula: '{}'", asset));
             }
@@ -1018,16 +1077,21 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
-            if !scopes[scope].2 || brace_depth != 0 {
+            if !modeled {
                 return Err(
                     "url declaration is outside modeled formula platform blocks".to_string()
                 );
             }
-            pending_url = Some(asset_from_url(raw_url, target_version)?);
+            pending_url = Some((asset_from_url(raw_url, target_version)?, scope));
             continue;
         }
 
         if let Some(arch) = depends_on_arch(code) {
+            if !modeled {
+                return Err(
+                    "architecture dependency is outside modeled formula platform blocks".to_string(),
+                );
+            }
             let frame = &mut scopes[scope].1;
             if frame.arch.is_some_and(|existing| existing != arch) {
                 return Err("conflicting architecture constraints in formula block".to_string());
@@ -1044,7 +1108,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                     let (frame, modeled) = match kind {
                         BlockKind::Formula => (empty, scope == 0 && brace_depth == 0),
                         BlockKind::Platform(frame) => (frame, scopes[scope].2 && brace_depth == 0),
-                        BlockKind::Other => (empty, false),
+                        BlockKind::LexicalScope | BlockKind::Other => (empty, false),
                     };
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
@@ -1691,6 +1755,38 @@ mod tests {
     }
 
     #[test]
+    fn out_of_scope_checksums_and_arch_dependencies_leave_formula_bytes_intact() {
+        let dir = Dir::new("out-of-scope-declarations");
+        let sha = format!("    sha256 \"{}\"", hex('b'));
+        let arch = "    depends_on arch: :x86_64";
+        let source = formula("1.5.5", &two('a', 'b')).replace(
+            &format!(
+                "    on_intel do\n      url \"#{{BASE}}/{LINUX_INTEL}\"\n  {sha}  \n    end"
+            ),
+            &format!("{arch}\n    url \"#{{BASE}}/{LINUX_INTEL}\"\n{sha}"),
+        );
+        assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        for (declaration, replacement) in [
+            (sha.as_str(), format!("    [].each {{ {} }}", sha.trim())),
+            (sha.as_str(), format!("    [].each {{\n{sha}\n    }}")),
+            (sha.as_str(), format!("    on_intel do\n{sha}\n    end")),
+            (arch, "    [].each { depends_on arch: :x86_64 }".to_string()),
+            (arch, "    [].each {\n      depends_on arch: :x86_64\n    }".to_string()),
+            (arch, "    if enabled\n      depends_on arch: :x86_64\n    end".to_string()),
+        ] {
+            let original = source.replace(declaration, &replacement);
+            assert_ne!(original, source);
+            assert!(verify_formula(&original).is_err(), "{replacement}");
+            let path = dir.write(&original);
+            assert!(
+                update(&dir.0, &path, &exact_two('c', 'd'), None).is_err(),
+                "{replacement}"
+            );
+            assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+        }
+    }
+
+    #[test]
     fn rejects_unpaired_url_or_orphan_sha256_or_duplicate_url() {
         let orphan_sha = format!(
             "class Busbar < Formula\n  version \"1.0.0\"\n  sha256 \"{}\"\nend\n",
@@ -2279,10 +2375,13 @@ mod tests {
             "    assert_match(/can't connect/, output)\n",
             "    pattern = /can't\nversion \"9.9.9\"\n/\n",
             "    n = 10 / 2\n    n /= 2\n    n = n/2\n    n = (n) /2\n",
+            "    count = 10\n    count /2\n",
             "    n = 10 /2\n    x = 1.5 /2\n    x = 0x10 /2\n    x = 0o10 /2\n    x = 0b10 /2\n    x = 1_000 /2\n",
             "    x = @ivar /2\n    x = @@cvar /2\n    x = $gvar /2\n    x = ?a /2\n",
             "    assert_match /[a/b]\\/can't\\.connect/im, output\n",
             "    foo /bar/\n",
+            "    puts /foo/\n",
+            "    puts /foo\n    url \"ignored\"\n    /\n",
         ];
         for body in test_bodies {
             let dir = Dir::new("ruby-slash");

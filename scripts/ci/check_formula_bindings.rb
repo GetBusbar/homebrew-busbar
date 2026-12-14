@@ -190,6 +190,11 @@ begin
 
   statements = formulae.first.dig(3, 1)
   binary = File.basename(path, ".rb")
+  expected_class = binary.capitalize.gsub(/[-_.\s]([a-zA-Z0-9])/) { Regexp.last_match(1).upcase }
+  expected_class = expected_class.tr("+", "x").sub(/(.)@(\d)/, '\1AT\2')
+  unless formulae.first[1][0] == :const_ref && formulae.first.dig(1, 1, 1) == expected_class
+    raise "expected 'class #{expected_class} < Formula' for #{File.basename(path)}"
+  end
 
   # The source formula has a single source tarball and builds on the host.
   if version

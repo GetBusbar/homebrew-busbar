@@ -232,6 +232,12 @@ native-job:
       ? scalar text
       : scalar text
 flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
+matrix-job:
+  timeout: 3h
+  parallel:
+    matrix:
+      - timeout: ["30m"]
+        tags: ["foo"]
 .template: {timeout: 3h}
 .opt-out: {inherit: {default: false}}
 .chain:

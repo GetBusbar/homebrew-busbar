@@ -36,6 +36,6 @@ class Busbar < Formula
   end
 
   test do
-    assert_match(/\bbusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar --version"))
+    assert_match(/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar --version"))
   end
 end
