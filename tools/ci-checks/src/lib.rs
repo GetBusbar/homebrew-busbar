@@ -1881,7 +1881,7 @@ mod tests {
     fn other_identifiers_starting_with_sha256_are_ignored() {
         let dir = Dir::new("ident");
         let source = format!(
-            "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
+            "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
             MAC_ARM,
             hex('a')
         );
@@ -1892,7 +1892,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
+                "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('b')
             )
