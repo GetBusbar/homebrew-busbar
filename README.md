@@ -42,8 +42,10 @@ brew upgrade busbar-admin   # if installed
 Formula updates are maintained on the private GitLab repository and mirrored here.
 Version and checksum updates must refer to the approved release artifacts.
 
-`set-shas` serializes cooperating release writers with a per-directory lock and
-checks the formula's identity and contents before renaming the staged update.
+`set-shas` serializes cooperating release writers with a per-directory lock
+(`.set-shas.lock`, created owner-only `0600`, so all release updates on a
+checkout must run under the same user account) and checks the formula's
+identity and contents before renaming the staged update.
 For checksum-only updates and `--check-shas` verification of a versioned formula,
 pass `--expected-version VERSION`. For updates, the tool compares it with the
 formula's version under the directory lock. Use `--version VERSION` to advance

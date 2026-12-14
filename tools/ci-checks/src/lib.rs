@@ -374,6 +374,7 @@ fn sha_line(line: &str) -> Option<Option<usize>> {
         .chars()
         .next()
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        || rest.trim_start_matches([' ', '\t']).starts_with('=')
     {
         return None;
     }
@@ -399,6 +400,7 @@ fn url_line(line: &str) -> Option<Option<&str>> {
         .chars()
         .next()
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        || rest.trim_start_matches([' ', '\t']).starts_with('=')
     {
         return None;
     }
@@ -1809,18 +1811,78 @@ fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
     })
 }
 
-fn expected_live_tap_repo(path: &Path) -> Option<&'static str> {
+fn live_tap_identity(
+    root: &Root,
+    input: &std::fs::File,
+    path: &Path,
+) -> Option<(&'static str, &'static str)> {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Ok(target) = input.metadata() {
+        let target_id = (target.dev(), target.ino());
+        for (rel, class_name, repo) in [
+            ("Formula/busbar.rb", "Busbar", "GetBusbar/busbar"),
+            ("Formula/busbar-admin.rb", "BusbarAdmin", "GetBusbar/busbar-cli-admin"),
+        ] {
+            if let Ok(live) = root.confine(Path::new(rel)) {
+                if let Ok(file) = live.open() {
+                    if let Ok(meta) = file.metadata() {
+                        if (meta.dev(), meta.ino()) == target_id {
+                            return Some((class_name, repo));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut parts = path.components().rev();
     let file = parts.next()?.as_os_str().to_str()?;
     let parent = parts.next()?.as_os_str().to_str()?;
-    if parent != "Formula" {
+    if !parent.eq_ignore_ascii_case("Formula") {
         return None;
     }
-    match file {
-        "busbar.rb" => Some("GetBusbar/busbar"),
-        "busbar-admin.rb" => Some("GetBusbar/busbar-cli-admin"),
-        _ => None,
+    if file.eq_ignore_ascii_case("busbar.rb") {
+        Some(("Busbar", "GetBusbar/busbar"))
+    } else if file.eq_ignore_ascii_case("busbar-admin.rb") {
+        Some(("BusbarAdmin", "GetBusbar/busbar-cli-admin"))
+    } else {
+        None
     }
+}
+
+fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("ruby")
+        .args(["-c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to invoke ruby -c: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(bytes) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to feed formula to ruby -c: {e}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for ruby -c: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let summary = detail.trim();
+        return Err(if summary.is_empty() {
+            "formula failed Ruby syntax check (ruby -c)".to_string()
+        } else {
+            format!("formula failed Ruby syntax check: {summary}")
+        });
+    }
+    Ok(())
 }
 
 const BUSBAR_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar"];
@@ -1868,7 +1930,7 @@ fn extract_slots(
     source: &str,
     target_version: Option<&str>,
     bind_release_urls: bool,
-    required_repo: Option<&'static str>,
+    live_identity: Option<(&'static str, &'static str)>,
 ) -> Result<Vec<ShaSlot>> {
     let empty = BlockFrame {
         os: None,
@@ -1877,11 +1939,14 @@ fn extract_slots(
     let mut scopes = vec![(0, empty, false)];
     let mut requirements = Vec::new();
     let mut documented_targets = None;
+    let required_class = live_identity.map(|(class_name, _)| class_name);
+    let required_repo = live_identity.map(|(_, repo)| repo);
     let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
         "GetBusbar/busbar" => &BUSBAR_APPROVED_REPOS[..],
         "GetBusbar/busbar-cli-admin" => &BUSBAR_ADMIN_LIVE_REPOS[..],
         _ => unreachable!(),
     });
+    let mut seen_formula_class = false;
     let mut scope = 0;
     let mut pending_url: Option<(String, usize)> = None;
     let mut slots: Vec<ShaSlot> = Vec::new();
@@ -1981,7 +2046,14 @@ fn extract_slots(
         if let Some(parsed) = url_line(line) {
             archive_seen = true;
             let raw_url = parsed.ok_or_else(|| "formula has a malformed url line".to_string())?;
-            if pending_url.is_some() {
+            if let Some(expected_class) = required_class {
+        if !seen_formula_class {
+            return Err(format!(
+                "expected 'class {expected_class} < Formula' for live tap formula"
+            ));
+        }
+    }
+    if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
             if !modeled {
@@ -2036,7 +2108,14 @@ fn extract_slots(
             requirements.push((scope, BlockFrame { os, arch }, code));
         }
         for event in events {
-            if pending_url.is_some() {
+            if let Some(expected_class) = required_class {
+        if !seen_formula_class {
+            return Err(format!(
+                "expected 'class {expected_class} < Formula' for live tap formula"
+            ));
+        }
+    }
+    if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
             match event {
@@ -2063,19 +2142,26 @@ fn extract_slots(
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
                     if modeled && matches!(kind, BlockKind::Formula) {
-                        documented_targets =
-                            formula_class_declaration(code).and_then(|(name, _)| match name {
-                                "Busbar" => Some(&BUSBAR_TARGETS[..]),
-                                "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
+                        let class_name = formula_class_declaration(code).map(|(name, _)| name);
+                        if let Some(expected_class) = required_class {
+                            if class_name != Some(expected_class) {
+                                return Err(format!(
+                                    "expected 'class {expected_class} < Formula' for live tap formula"
+                                ));
+                            }
+                            seen_formula_class = true;
+                        }
+                        documented_targets = class_name.and_then(|name| match name {
+                            "Busbar" => Some(&BUSBAR_TARGETS[..]),
+                            "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
+                            _ => None,
+                        });
+                        if required_repo.is_none() {
+                            approved_repos = class_name.and_then(|name| match name {
+                                "Busbar" => Some(&BUSBAR_APPROVED_REPOS[..]),
+                                "BusbarAdmin" => Some(&BUSBAR_ADMIN_COMPAT_REPOS[..]),
                                 _ => None,
                             });
-                        if required_repo.is_none() {
-                            approved_repos =
-                                formula_class_declaration(code).and_then(|(name, _)| match name {
-                                    "Busbar" => Some(&BUSBAR_APPROVED_REPOS[..]),
-                                    "BusbarAdmin" => Some(&BUSBAR_ADMIN_COMPAT_REPOS[..]),
-                                    _ => None,
-                                });
                         }
                     }
                     if modeled && matches!(kind, BlockKind::Formula) {
@@ -2086,6 +2172,13 @@ fn extract_slots(
         }
     }
 
+    if let Some(expected_class) = required_class {
+        if !seen_formula_class {
+            return Err(format!(
+                "expected 'class {expected_class} < Formula' for live tap formula"
+            ));
+        }
+    }
     if pending_url.is_some() {
         return Err("url declaration is missing a matching sha256 line".to_string());
     }
@@ -2326,6 +2419,7 @@ fn verify_checksums(
     let formula = root.confine(path)?;
     let input = formula.open()?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
+    check_ruby_syntax(&bytes)?;
     let (source, _) = formula_text(&bytes)?;
     let current_version = formula_version(source)?;
     if let Some(version) = current_version {
@@ -2336,7 +2430,7 @@ fn verify_checksums(
         source,
         current_version,
         current_version.is_some(),
-        expected_live_tap_repo(path),
+        live_tap_identity(root, &input, path),
     )?;
     check_release_tag(current_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, checksum_map(checksums)?)?;
@@ -2390,6 +2484,7 @@ fn update_with_temp(
     let lock = formula.lock()?;
     let input = formula.open_for_update(&lock)?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
+    check_ruby_syntax(&bytes)?;
     let (source, trailing) = formula_text(&bytes)?;
     let mut source = source.to_owned();
 
@@ -2419,7 +2514,7 @@ fn update_with_temp(
         &source,
         target_version,
         target_version.is_some(),
-        expected_live_tap_repo(path),
+        live_tap_identity(root, &input, path),
     )?;
     check_release_tag(target_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, map)?;
@@ -2457,6 +2552,7 @@ fn update_with_temp(
     }
     let mut out = out.into_bytes();
     out.extend_from_slice(trailing);
+    check_ruby_syntax(&out)?;
     formula.replace_locked(&input, &bytes, &out, temporary)
 }
 
@@ -4003,13 +4099,20 @@ mod tests {
                 "  def ratio(total, # units per group\n",
                 "    units = [\n      1, 2\n    ].size,\n",
                 "    groups = units /2\n  )\n    total /units\n    groups /2\n  end\n",
-                "  def half_again(\n    size\n  ) = size /2\n",
                 "  def bare_ratio total, # units per group\n",
                 "    units = [1, 2].size,\n",
                 "    groups = units /2\n    total /units\n    groups /2\n  end\n",
             );
             format!("{body}{methods}end\n")
         };
+        let with_endless = {
+            let body = formula("1.5.5", &two('a', 'b'));
+            let body = body.strip_suffix("end\n").unwrap();
+            format!("{body}  def half_again(\n    size\n  ) = size /2\nend\n")
+        };
+        assert!(is_newer(&with_endless, "1.5.6").unwrap());
+        assert_eq!(verify_formula(&with_endless).unwrap(), [MAC_ARM, LINUX_INTEL]);
+
         let original = insert(formula("1.5.5", &two('a', 'b')));
         assert!(is_newer(&original, "1.5.6").unwrap());
         let path = dir.write(&original);
@@ -5063,5 +5166,46 @@ mod tests {
             matches!(err, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
             "unexpected error: {err:?}"
         );
+
+        let err_lower = run_in_os(
+            &dir.0,
+            &[
+                "formula/busbar-admin.rb",
+                "--check-shas",
+                "--checksums=admin.sums",
+                &format!("--expected-version={admin_ver}"),
+                &format!("--release-tag=v{admin_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_lower, Failure::Error(_)),
+            "unexpected error for lowercase path: {err_lower:?}"
+        );
+
+        let broken_ruby = busbar_src.replacen("bin.install \"busbar\"", "bin.install \"busbar\",", 1);
+        fs::write(dir.0.join("Formula/busbar.rb"), &broken_ruby).unwrap();
+        let err_syntax = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                "--check-shas",
+                "--checksums=busbar.sums",
+                &format!("--expected-version={busbar_ver}"),
+                &format!("--release-tag=v{busbar_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_syntax, Failure::Error(ref msg) if msg.contains("Ruby syntax check")),
+            "unexpected error for invalid Ruby: {err_syntax:?}"
+        );
+
+        let local_url_var = busbar_src.replacen(
+            "bin.install \"busbar\"",
+            "url=\"unused\"\n    bin.install \"busbar\"",
+            1,
+        );
+        verify_formula(&local_url_var).unwrap();
     }
 }

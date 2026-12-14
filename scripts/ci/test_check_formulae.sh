@@ -528,22 +528,28 @@ awk '
   /^  on_macos do/ { print "    raise \"debug stop\"" }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'possible exit in formula scope'
-live_version=$(sed -n 's/^  version "\([^"]*\)"$/\1/p' Formula/busbar.rb)
-[ -n "$live_version" ] || { echo 'FAIL: could not extract live version from Formula/busbar.rb' >&2; exit 1; }
+live_version=$(ruby -rripper -e '
+  tree = Ripper.sexp(File.read(ARGV.fetch(0)))
+  formula = tree[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
+  cmd = formula.dig(3, 1).find { |node| node[0] == :command && node.dig(1, 1) == "version" }
+  val = cmd&.dig(2, 1, 0, 1, 1, 1)
+  abort "FAIL: could not extract live version" unless val
+  puts val
+' Formula/busbar.rb)
 awk -v ver="$live_version" '
-  $0 == "  version \"" ver "\"" { print "  version \"" ver "\";"; changed = 1; next }
+  /^[ \t]*version[ \t]+"/ && !changed { print "  version \"" ver "\";"; changed = 1; next }
   { print }
   END { if (!changed) exit 1 }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 awk -v ver="$live_version" '
-  $0 == "  version \"" ver "\"" { print "  version \\"; print "    \"" ver "\""; changed = 1; next }
+  /^[ \t]*version[ \t]+"/ && !changed { print "  version \\"; print "    \"" ver "\""; changed = 1; next }
   { print }
   END { if (!changed) exit 1 }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected a standalone single-line version declaration'
 awk -v ver="$live_version" '
-  $0 == "  version \"" ver "\"" { print "  version \"" ver "\"; desc \"extra\""; changed = 1; next }
+  /^[ \t]*version[ \t]+"/ && !changed { print "  version \"" ver "\"; desc \"extra\""; changed = 1; next }
   { print }
   END { if (!changed) exit 1 }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
