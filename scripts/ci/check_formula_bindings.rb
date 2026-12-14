@@ -470,12 +470,17 @@ def test_body(test)
   test.dig(2, 0) == :do_block ? test.dig(2, 2, 1) : test.dig(2, 2)
 end
 
+def version_shell_output(binary)
+  # Parsing this source requires a string_embexpr for bin and a literal suffix.
+  %q{shell_output("#{bin}/%s --version")} % binary
+end
+
 def verify_prebuilt_test(statements, binary)
   tests = test_blocks(statements)
   raise "expected exactly one class-level test block" unless tests.length == 1
 
-  assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/%s --version"))}
-  expected = without_token_positions(Ripper.sexp(assertion % [binary, binary]).dig(1, 0))
+  assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, %s)}
+  expected = without_token_positions(Ripper.sexp(assertion % [binary, version_shell_output(binary)]).dig(1, 0))
   valid = reachable_statement?(test_body(tests.first), "version assert_match") do |node|
     without_token_positions(node) == expected
   end
@@ -489,21 +494,14 @@ def verify_source_test(statements)
   raise "source formula test block must call version.head?" unless calls_version_head?(test.dig(2, 2))
 
   body = test_body(test)
+  expected_output = without_token_positions(Ripper.sexp(version_shell_output("busbar")).dig(1, 0))
   valid = reachable_statement?(body, "version assert_match") do |node, index|
     args = command(node, "assert_match")
     next false unless args.is_a?(Array) && args.size == 2
     previous = body[index - 1] if index.positive?
     next false unless source_test_matcher?(args[0], previous)
 
-    output = args[1]
-    next false unless output[0] == :method_add_arg && output.dig(1, 0) == :fcall &&
-                      output.dig(1, 1, 1) == "shell_output" && output.dig(2, 0) == :arg_paren &&
-                      output.dig(2, 1, 0) == :args_add_block && output.dig(2, 1, 2) == false
-
-    interpolation, suffix, *extra = string_parts(output.dig(2, 1, 1))
-    extra.empty? && interpolation&.first == :string_embexpr && interpolation[1].size == 1 &&
-      interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "bin" &&
-      suffix&.first == :@tstring_content && suffix[1] == "/busbar --version"
+    without_token_positions(args[1]) == expected_output
   end
   raise 'source formula test block must assert_match against shell_output("#{bin}/busbar --version") with an anchored version regex' unless valid
 end

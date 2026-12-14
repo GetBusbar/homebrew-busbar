@@ -22,11 +22,13 @@ const MAX_ASSET_NAME_BYTES: usize = 256;
 
 pub const USAGE: &str = "usage: set-shas FORMULA --checksums FILE [--version VERSION | --expected-version VERSION]\n       \
 set-shas FORMULA ASSET=SHA256 [ASSET=SHA256 ...] [--version VERSION | --expected-version VERSION]\n       \
+set-shas FORMULA --check-shas [--expected-version VERSION] (--checksums FILE | ASSET=SHA256 ...)\n       \
 set-shas FORMULA --check-version VERSION\n\n\
 Each checksum must be bound to the exact archive filename referenced by a url\n\
 declaration in the formula (either via a SHA256SUMS file or ASSET=SHA256 pairs).\n\
 Checksum-only updates of versioned formulae require --expected-version.\n\
 VERSION must match the current formula version under the directory lock.\n\
+--check-shas (alias --verify) compares the formula against supplied checksums without writing.\n\
 Positional bare SHA256 values are rejected to prevent silent architecture swaps.\n\n\
 The directory lock serializes cooperating release writers. Before rename,\n\
 set-shas checks the formula's identity and contents for concurrent changes.\n\
@@ -1344,17 +1346,8 @@ fn platform_condition(statement: &str) -> Option<BlockFrame> {
         .strip_prefix('(')
         .and_then(|inner| inner.strip_suffix(')'))
     {
-        let mut depth = 0usize;
-        for byte in inner.bytes() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth = depth.checked_sub(1)?,
-                _ => {}
-            }
-        }
-        if depth != 0 {
-            return None;
-        }
+        // Each iteration consumes a pair and adjacent whitespace. The exact
+        // selector match below rules out any leftover parentheses or operators.
         condition = inner.trim();
     }
     match condition {
@@ -1911,6 +1904,109 @@ pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     Ok(slots.into_iter().map(|s| s.asset).collect())
 }
 
+fn check_expected_version(
+    current_version: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected_version {
+        version_tuple(expected)?;
+        let current = current_version
+            .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
+        if current != expected {
+            return Err(format!(
+                "expected formula version {expected}, found {current}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn checksum_map(checksums: &Checksums) -> Result<&BTreeMap<String, String>> {
+    let map = match checksums {
+        Checksums::Exact(m) | Checksums::Manifest(m) => m,
+    };
+    if map.is_empty() {
+        return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
+    }
+    for (asset, sha) in map {
+        if matches!(checksums, Checksums::Exact(_)) {
+            validate_asset_name(asset)?;
+        }
+        if !is_sha256(sha) {
+            return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_checksums(
+    slots: &[ShaSlot],
+    checksums: &Checksums,
+    map: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    if matches!(checksums, Checksums::Exact(_)) {
+        let expected_assets: BTreeSet<&str> = slots.iter().map(|s| s.asset.as_str()).collect();
+        for asset in map.keys() {
+            if !expected_assets.contains(asset.as_str()) {
+                return Err(format!(
+                    "unexpected archive '{}' not referenced by formula",
+                    asset
+                ));
+            }
+        }
+    }
+
+    let mut resolved: Vec<String> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let sha = map.get(&slot.asset).ok_or_else(|| match checksums {
+            Checksums::Exact(_) => format!("missing checksum for archive '{}'", slot.asset),
+            Checksums::Manifest(_) => {
+                format!(
+                    "missing checksum for archive '{}' in checksums file",
+                    slot.asset
+                )
+            }
+        })?;
+        resolved.push(sha.clone());
+    }
+
+    let mut unique: Vec<&String> = resolved.iter().collect();
+    unique.sort();
+    unique.dedup();
+    if unique.len() != resolved.len() {
+        return Err("duplicate checksums: each platform archive has its own sha256".to_string());
+    }
+    Ok(resolved)
+}
+
+fn verify_checksums(
+    root: &Root,
+    path: &Path,
+    checksums: &Checksums,
+    expected_version: Option<&str>,
+) -> Result<()> {
+    let formula = root.confine(path)?;
+    let input = formula.open()?;
+    let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
+    let (source, _) = formula_text(&bytes)?;
+    let current_version = formula_version(source)?;
+    if let Some(version) = current_version {
+        version_tuple(version)?;
+    }
+    check_expected_version(current_version, expected_version)?;
+    let slots = extract_slots(source, current_version, false)?;
+    let resolved = resolve_checksums(&slots, checksums, checksum_map(checksums)?)?;
+    for (slot, expected) in slots.iter().zip(resolved) {
+        if slot.current_sha != expected {
+            return Err(format!(
+                "sha256 mismatch for archive '{}': expected {}, found {}",
+                slot.asset, expected, slot.current_sha
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Updates a formula under its directory lock. Supply the expected version for
 /// checksum-only updates of a versioned formula.
 pub fn update(
@@ -1934,21 +2030,7 @@ fn update_with_temp(
     if version.is_some() && expected_version.is_some() {
         return Err("--expected-version is only for checksum-only updates".to_string());
     }
-    let map = match checksums {
-        Checksums::Exact(m) | Checksums::Manifest(m) => m,
-    };
-    if map.is_empty() {
-        return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
-    }
-    for (asset, sha) in map {
-        if matches!(checksums, Checksums::Exact(_)) {
-            validate_asset_name(asset)?;
-        }
-        if !is_sha256(sha) {
-            return Err("checksums must be 64 lowercase hexadecimal digits".to_string());
-        }
-    }
-
+    let map = checksum_map(checksums)?;
     let formula = root.confine(path)?;
     let lock = formula.lock()?;
     let input = formula.open_for_update(&lock)?;
@@ -1980,51 +2062,11 @@ fn update_with_temp(
                 .to_string(),
         );
     }
-    if let Some(expected) = expected_version {
-        version_tuple(expected)?;
-        let current = target_version
-            .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
-        if current != expected {
-            return Err(format!(
-                "expected formula version {expected}, found {current}"
-            ));
-        }
-    }
+    check_expected_version(target_version, expected_version)?;
 
     let slots = extract_slots(&source, target_version, version_span.is_some())?;
 
-    if let Checksums::Exact(exact_map) = checksums {
-        let expected_assets: BTreeSet<&str> = slots.iter().map(|s| s.asset.as_str()).collect();
-        for asset in exact_map.keys() {
-            if !expected_assets.contains(asset.as_str()) {
-                return Err(format!(
-                    "unexpected archive '{}' not referenced by formula",
-                    asset
-                ));
-            }
-        }
-    }
-
-    let mut resolved: Vec<String> = Vec::with_capacity(slots.len());
-    for slot in &slots {
-        let sha = map.get(&slot.asset).ok_or_else(|| match checksums {
-            Checksums::Exact(_) => format!("missing checksum for archive '{}'", slot.asset),
-            Checksums::Manifest(_) => {
-                format!(
-                    "missing checksum for archive '{}' in checksums file",
-                    slot.asset
-                )
-            }
-        })?;
-        resolved.push(sha.clone());
-    }
-
-    let mut unique: Vec<&String> = resolved.iter().collect();
-    unique.sort();
-    unique.dedup();
-    if unique.len() != resolved.len() {
-        return Err("duplicate checksums: each platform archive has its own sha256".to_string());
-    }
+    let resolved = resolve_checksums(&slots, checksums, map)?;
 
     let current: Vec<&str> = slots.iter().map(|s| s.current_sha.as_str()).collect();
     if let Some(((start, end), new_ver)) = version_span {
@@ -2087,6 +2129,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
     let mut positional: Vec<OsString> = Vec::new();
     let mut version: Option<String> = None;
     let mut check: Option<String> = None;
+    let mut check_shas = false;
     let mut expected_version: Option<String> = None;
     let mut checksums_file = None;
     let mut seen = BTreeSet::new();
@@ -2105,6 +2148,15 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
                 OsStr::from_bytes(fields.next().unwrap_or_default()),
                 "option",
             )?;
+            if matches!(name.as_str(), "--check-shas" | "--verify") {
+                if fields.next().is_some() || check_shas {
+                    return Err(Failure::Usage(format!(
+                        "{name} takes no value and may be used only once"
+                    )));
+                }
+                check_shas = true;
+                continue;
+            }
             if !matches!(
                 name.as_str(),
                 "--version" | "--check-version" | "--checksums" | "--expected-version"
@@ -2135,9 +2187,14 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
         ));
     }
     let formula = PathBuf::from(positional.remove(0));
+    if check_shas && (version.is_some() || check.is_some()) {
+        return Err(Failure::Usage(
+            "--check-shas cannot be combined with --version or --check-version".to_string(),
+        ));
+    }
     if expected_version.is_some() && (version.is_some() || check.is_some()) {
         return Err(Failure::Usage(
-            "--expected-version is only for checksum-only updates".to_string(),
+            "--expected-version cannot be combined with --version or --check-version".to_string(),
         ));
     }
     let root = Root::open(root).map_err(Failure::Error)?;
@@ -2177,15 +2234,20 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Checksums::Exact(parse_asset_pairs(&pairs).map_err(Failure::Error)?)
     };
-    update_with_temp(
-        &root,
-        &formula,
-        &checksums,
-        version.as_deref(),
-        expected_version.as_deref(),
-        None,
-    )
-    .map_err(Failure::Error)?;
+    if check_shas {
+        verify_checksums(&root, &formula, &checksums, expected_version.as_deref())
+            .map_err(Failure::Error)?;
+    } else {
+        update_with_temp(
+            &root,
+            &formula,
+            &checksums,
+            version.as_deref(),
+            expected_version.as_deref(),
+            None,
+        )
+        .map_err(Failure::Error)?;
+    }
     Ok(String::new())
 }
 
@@ -3982,7 +4044,26 @@ mod tests {
             .replace("on_arm do", "if Hardware::CPU.arm?")
             .replace("on_intel do", "if Hardware::CPU.intel?");
         assert_eq!(verify_formula(&predicates).unwrap(), verify_formula(source).unwrap());
-        assert!(platform_condition("if (OS.linux?) && (OS.mac?)").is_none());
+    }
+
+    #[test]
+    fn platform_condition_accepts_deeply_nested_selectors() {
+        let condition = format!(
+            "if {}OS.linux?{} then",
+            "( ".repeat(5_000),
+            " )".repeat(5_000)
+        );
+        assert_eq!(
+            platform_condition(&condition).unwrap().os,
+            Some(TargetOs::Linux)
+        );
+        for invalid in [
+            "if (OS.linux?) && (OS.mac?)",
+            "if ((OS.linux?)",
+            "if (OS.linux?))",
+        ] {
+            assert!(platform_condition(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]
@@ -4043,6 +4124,70 @@ mod tests {
             parse_checksum_bytes(&contents).unwrap_err(),
             "checksums file contains no usable archive entries"
         );
+    }
+
+    #[test]
+    fn check_shas_verifies_manifest_and_pairs_without_writing() {
+        let dir = Dir::new("check-shas");
+        let original = formula("1.5.5", &two('a', 'b'));
+        let path = dir.write(&original);
+        let before = fs::metadata(&path).unwrap();
+
+        for (mac, linux, mismatch) in [
+            ('a', 'b', None),
+            ('c', 'b', Some(MAC_ARM)),
+            ('a', 'd', Some(LINUX_INTEL)),
+            ('b', 'a', Some(MAC_ARM)),
+        ] {
+            dir.write_named(
+                "SHA256SUMS",
+                &format!("{}  {LINUX_INTEL}\n{}  {MAC_ARM}\n", hex(linux), hex(mac)),
+            );
+            let mac = pair(MAC_ARM, mac);
+            let linux = pair(LINUX_INTEL, linux);
+            for arguments in [
+                args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"]),
+                args(&[
+                    "busbar.rb",
+                    "--verify",
+                    &linux,
+                    &mac,
+                    "--expected-version",
+                    "1.5.5",
+                ]),
+            ] {
+                let result = run_in(&dir.0, &arguments);
+                if let Some(asset) = mismatch {
+                    assert!(matches!(result, Err(Failure::Error(message))
+                        if message.contains(&format!("sha256 mismatch for archive '{asset}'"))));
+                } else {
+                    assert_eq!(result, Ok(String::new()));
+                }
+            }
+        }
+
+        let manifest_args = ["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"];
+        let mut wrong_version = args(&manifest_args);
+        wrong_version.extend(args(&["--expected-version", "1.5.6"]));
+        assert!(matches!(
+            run_in(&dir.0, &wrong_version),
+            Err(Failure::Error(message)) if message.contains("expected formula version 1.5.6, found 1.5.5")
+        ));
+        for flag in ["--version", "--check-version"] {
+            let mut conflicting = args(&manifest_args);
+            conflicting.extend(args(&[flag, "1.5.6"]));
+            assert!(matches!(
+                run_in(&dir.0, &conflicting),
+                Err(Failure::Usage(_))
+            ));
+        }
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert!(!dir.0.join(".set-shas.lock").exists());
+        assert_eq!(dir.leftovers(), ["SHA256SUMS"]);
     }
 
     #[test]
