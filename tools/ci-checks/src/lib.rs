@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 mod confined;
 pub use confined::{confine, Confined};
-use confined::{MAX_CHECKSUM_BYTES, MAX_FORMULA_BYTES};
+use confined::{Root, MAX_CHECKSUM_BYTES, MAX_FORMULA_BYTES};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -134,9 +134,22 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
         brace_depth,
         events,
         version_call,
+        sha_call,
+        inline_declaration,
         ..
     } in ruby_lines(source)?.0
     {
+        if sha_call && inline_declaration == Some("sha256") {
+            return Err(
+                "sha256 declaration must be on its own line inside a modeled platform block"
+                    .to_string(),
+            );
+        }
+        if sha_call && !matches!(sha_line(line), Some(Some(_))) {
+            return Err(
+                "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
+            );
+        }
         if version_call && formula_body.is_some() {
             if formula_body != Some((depth, brace_depth)) {
                 return Err("nested version declaration in the formula class body".to_string());
@@ -425,6 +438,7 @@ struct CodeLine<'a> {
     events: Vec<BlockEvent>,
     inline_declaration: Option<&'static str>,
     version_call: bool,
+    sha_call: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -575,24 +589,57 @@ fn assignment_local(lhs: &str) -> Option<&str> {
 }
 
 fn inline_formula_declaration(code: &str) -> Option<&'static str> {
-    for name in ["url", "sha256"] {
-        if code.strip_prefix(name).is_some_and(|tail| {
-            tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
-        }) {
-            return Some(name);
-        }
+    if code.strip_prefix("url").is_some_and(|tail| {
+        tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
+    }) {
+        return Some("url");
     }
-    depends_on_arch(code).map(|_| "architecture dependency")
+    if arch_dependency_arguments(code).is_some() {
+        return Some("architecture dependency");
+    }
+    None
 }
 
-fn version_declaration(code: &str) -> bool {
-    code.strip_prefix("version").is_some_and(|rest| {
+fn setter_call(code: &str, following: &str, name: &str) -> bool {
+    code.strip_prefix(name).is_some_and(|rest| {
         let argument = rest.trim_start();
         if let Some(argument) = argument.strip_prefix('(') {
-            !argument.trim_start().starts_with(')')
-        } else {
-            argument.starts_with(['"', '\'']) || argument.starts_with("\\")
+            let argument = argument.trim_start();
+            let first = if argument.is_empty() || argument.starts_with('#') {
+                following
+                    .lines()
+                    .map(str::trim_start)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                    .unwrap_or("")
+            } else {
+                argument
+            };
+            return !first.starts_with(')');
         }
+        if argument.len() == rest.len() {
+            return argument.starts_with(['"', '\'', '`', '\\']);
+        }
+        let word = argument
+            .split(|c: char| !identifier_char(c))
+            .next()
+            .unwrap_or("");
+        if !word.is_empty() && word != "?" {
+            return !matches!(
+                word,
+                "if" | "unless" | "while" | "until" | "rescue" | "and" | "or" | "do" | "end"
+            );
+        }
+        if let Some(tail) = argument.strip_prefix(['+', '-', '*', '&', '/', '%', '?', '!', '~']) {
+            return tail.starts_with(|c: char| !c.is_whitespace() && c != '=')
+                && !argument.starts_with("&&")
+                && !argument.starts_with("&.");
+        }
+        argument.starts_with(['"', '\'', '`', '[', '\\'])
+            || argument.starts_with("::")
+            || argument.strip_prefix(':').is_some_and(|tail| {
+                tail.starts_with(|c: char| identifier_char(c) || matches!(c, '"' | '\''))
+            })
+            || heredoc_opener(argument).is_some()
     })
 }
 
@@ -649,6 +696,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut resumed_at = None;
         let mut inline_declaration = None;
         let mut version_call = false;
+        let mut sha_call = false;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
@@ -745,7 +793,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             continue;
                         }
                     }
-                    b'u' | b's' | b'd' if i != first_token
+                    b'u' | b'd' if i != first_token
                         && i > 0
                         && (bytes[i - 1].is_ascii_whitespace()
                             || b";{(".contains(&bytes[i - 1])
@@ -754,12 +802,20 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         inline_declaration = inline_formula_declaration(&line[i..]);
                     }
-                    b'v' if (i == 0 || bytes[i - 1].is_ascii_whitespace()
-                        || b";{([=,".contains(&bytes[i - 1])
-                        || line[..i].ends_with("self."))
-                        && version_declaration(&line[i..]) =>
+                    b'v' | b's' if i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        || b";{([=,.".contains(&bytes[i - 1])
+                        || line[..i].ends_with("::") =>
                     {
-                        version_call = true;
+                        if byte == b'v' && setter_call(&line[i..], &source[next_line..], "version") {
+                            version_call = true;
+                        } else if byte == b's'
+                            && setter_call(&line[i..], &source[next_line..], "sha256")
+                        {
+                            sha_call = true;
+                            if i != first_token {
+                                inline_declaration = Some("sha256");
+                            }
+                        }
                     }
                     b'i' | b'u' | b'c' | b'b' | b'w'
                         if expression_opener(&line[..i], &line[i..]) =>
@@ -831,6 +887,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 events,
                 inline_declaration,
                 version_call,
+                sha_call,
             });
         }
     }
@@ -975,14 +1032,30 @@ fn block_events(
     events
 }
 
-fn depends_on_arch(code: &str) -> Option<TargetArch> {
-    let rest = code.strip_prefix("depends_on")?.trim_start();
-    let rest = rest.strip_prefix('(').map_or(rest, str::trim_start);
-    let rest = rest.strip_prefix("arch:")?.trim_start();
-    match rest.split([',', ' ', '\t', ')', '}', ';']).next()? {
-        ":x86_64" => Some(TargetArch::X86_64),
-        ":arm64" => Some(TargetArch::Arm64),
-        _ => None,
+fn arch_dependency_arguments(code: &str) -> Option<(&str, bool)> {
+    let tail = code.strip_prefix("depends_on")?;
+    if !tail.starts_with([' ', '\t', '(']) {
+        return None;
+    }
+    let tail = tail.trim_start();
+    let parenthesized = tail.starts_with('(');
+    let arguments = tail.strip_prefix('(').map_or(tail, str::trim_start);
+    Some((arguments.strip_prefix("arch:")?.trim_start(), parenthesized))
+}
+
+fn depends_on_arch(code: &str) -> Result<Option<TargetArch>> {
+    let Some((argument, parenthesized)) = arch_dependency_arguments(code) else {
+        return Ok(None);
+    };
+    let value = if parenthesized {
+        argument.strip_suffix(')').map(str::trim_end)
+    } else {
+        Some(argument)
+    };
+    match value {
+        Some(":x86_64") => Ok(Some(TargetArch::X86_64)),
+        Some(":arm64") => Ok(Some(TargetArch::Arm64)),
+        _ => Err("unsupported depends_on arch constraint".to_string()),
     }
 }
 
@@ -1072,6 +1145,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
         brace_depth,
         events,
         inline_declaration,
+        sha_call,
         ..
     } in ruby_lines(source)?.0
     {
@@ -1081,7 +1155,10 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                 "{name} declaration must be on its own line inside a modeled platform block"
             ));
         }
-        if let Some(parsed) = sha_line(line) {
+        if let Some(parsed) = (sha_call || (pending_url.is_some() && code == "sha256"))
+            .then(|| sha_line(line))
+            .flatten()
+        {
             if !modeled {
                 return Err(
                     "sha256 declaration is outside modeled formula platform blocks".to_string()
@@ -1122,7 +1199,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             continue;
         }
 
-        if let Some(arch) = depends_on_arch(code) {
+        if let Some(arch) = depends_on_arch(code)? {
             if !modeled {
                 return Err(
                     "architecture dependency is outside modeled formula platform blocks".to_string(),
@@ -1205,11 +1282,11 @@ pub fn update(
     checksums: &Checksums,
     version: Option<&str>,
 ) -> Result<()> {
-    update_with_temp(root, path, checksums, version, None, None)
+    update_with_temp(&Root::open(root)?, path, checksums, version, None, None)
 }
 
 fn update_with_temp(
-    root: &Path,
+    root: &Root,
     path: &Path,
     checksums: &Checksums,
     version: Option<&str>,
@@ -1231,7 +1308,7 @@ fn update_with_temp(
         }
     }
 
-    let formula = confine(root, path)?;
+    let formula = root.confine(path)?;
     let _lock = formula.lock()?;
     let input = formula.open()?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
@@ -1345,9 +1422,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, Failure> {
 
 /// Runs with native path arguments and validates UTF-8 only for text arguments.
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> std::result::Result<String, Failure> {
-    let root = std::env::current_dir()
-        .map_err(|e| Failure::Error(format!("cannot determine the working directory: {}", e)))?;
-    run_in_os(&root, args)
+    run_in_os(Path::new("."), args)
 }
 
 /// Like `run`, but the formula (and any `--checksums` file) must live under `root`.
@@ -1418,13 +1493,14 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             "--expected-version is only for checksum-only updates".to_string(),
         ));
     }
+    let root = Root::open(root).map_err(Failure::Error)?;
     if let Some(candidate) = check {
         if version.is_some() || checksums_file.is_some() || !positional.is_empty() {
             return Err(Failure::Usage(
                 "--check-version cannot update the formula".to_string(),
             ));
         }
-        let formula = confine(root, &formula).map_err(Failure::Error)?;
+        let formula = root.confine(&formula).map_err(Failure::Error)?;
         let input = formula.open().map_err(Failure::Error)?;
         let bytes = formula
             .read_bytes(&input, MAX_FORMULA_BYTES)
@@ -1439,7 +1515,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
                 "--checksums cannot be combined with explicit ASSET=SHA256 arguments".to_string(),
             ));
         }
-        let confined_sums = confine(root, &sums_path).map_err(Failure::Error)?;
+        let confined_sums = root.confine(&sums_path).map_err(Failure::Error)?;
         let input = confined_sums.open().map_err(Failure::Error)?;
         let sums = confined_sums.read_bytes(&input, MAX_CHECKSUM_BYTES).map_err(Failure::Error)?;
         Checksums::Manifest(parse_checksum_bytes(&sums).map_err(Failure::Error)?)
@@ -1455,7 +1531,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
         Checksums::Exact(parse_asset_pairs(&pairs).map_err(Failure::Error)?)
     };
     update_with_temp(
-        root,
+        &root,
         &formula,
         &checksums,
         version.as_deref(),
@@ -1827,6 +1903,10 @@ mod tests {
             (arch, "    [].each { depends_on arch: :x86_64 }".to_string()),
             (arch, "    [].each {\n      depends_on arch: :x86_64\n    }".to_string()),
             (arch, "    if enabled\n      depends_on arch: :x86_64\n    end".to_string()),
+            (arch, format!("{arch}, arch: :arm64")),
+            (arch, format!("{arch} if enabled")),
+            (arch, format!("{arch} unless disabled")),
+            (arch, format!("{arch}, unexpected: true")),
         ] {
             let original = source.replace(declaration, &replacement);
             assert_ne!(original, source);
@@ -2371,6 +2451,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_nonliteral_setters_and_preserves_getters() {
+        let dir = Dir::new("nonliteral-setters");
+        let source = formula("1.5.5", &two('a', 'b')).replace(
+            "  on_linux do",
+            "  test do\n    assert_match version.to_s, output\n    assert_match sha256(), output\n    url_text = \"release/#{version}/archive\"\n  end\n  on_linux do",
+        );
+        assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        for setter in [
+            "version FOO",
+            "self.version @release",
+            "version release_version + '.0'",
+            "sha256 CHECKSUM",
+            "self.sha256 BAR",
+            "self.sha256(compute_digest)",
+        ] {
+            let original = source.replace("  on_linux do", &format!("  {setter}\n  on_linux do"));
+            assert!(is_newer(&original, "1.5.6").is_err(), "{setter}");
+            let path = dir.write(&original);
+            assert!(update(&dir.0, &path, &exact_two('c', 'd'), None).is_err(), "{setter}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn rejects_nested_formula_version_declarations() {
         let source = formula("1.5.5", &two('a', 'b'));
         let nested_msg = "nested version declaration in the formula class body";
@@ -2610,9 +2714,10 @@ mod tests {
         let name = c".busbar.rb.collision.tmp";
         let sentinel_path = dir.0.join(OsStr::from_bytes(name.to_bytes()));
         let sentinel = b"existing temporary contents\x00\xff";
+        let root = Root::open(&dir.0).unwrap();
         fs::write(&sentinel_path, sentinel).unwrap();
         assert!(update_with_temp(
-            &dir.0,
+            &root,
             &path,
             &exact_two('c', 'd'),
             Some("1.0.1"),
@@ -2623,7 +2728,7 @@ mod tests {
         assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel);
         fs::remove_file(sentinel_path).unwrap();
         update_with_temp(
-            &dir.0,
+            &root,
             &path,
             &exact_two('c', 'd'),
             Some("1.0.1"),
@@ -2675,6 +2780,31 @@ mod tests {
         assert_eq!(fs::read_to_string(moved.join("busbar.rb")).unwrap(), "replacement");
         assert_eq!(fs::read_to_string(target).unwrap(), "external");
         assert!(confine(&inside.0, Path::new("sub/busbar.rb")).is_err());
+    }
+
+    #[test]
+    fn replacing_the_root_path_cannot_redirect_either_input() {
+        let dir = Dir::new("root-swap");
+        let root_path = dir.0.join("root");
+        let moved = dir.0.join("moved");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("busbar.rb"), "original formula").unwrap();
+        fs::write(root_path.join("SHA256SUMS"), "original manifest").unwrap();
+        let root = Root::open(&root_path).unwrap();
+
+        fs::rename(&root_path, &moved).unwrap();
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("busbar.rb"), "other formula").unwrap();
+        fs::write(root_path.join("SHA256SUMS"), "other manifest").unwrap();
+
+        for (name, contents) in [
+            ("busbar.rb", "original formula"),
+            ("SHA256SUMS", "original manifest"),
+        ] {
+            assert_eq!(root.confine(Path::new(name)).unwrap().read().unwrap(), contents);
+            assert_eq!(root.confine(&moved.join(name)).unwrap().read().unwrap(), contents);
+            assert!(root.confine(&root_path.join(name)).is_err());
+        }
     }
 
     #[test]

@@ -83,6 +83,9 @@ reject 'unvalidated sha256 declarations outside modeled url/sha256 pairs'
 sed 's/^  version ".*"/  version "01.5.5"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected a stable release version MAJOR.MINOR.PATCH'
 
+sed "s/^  version \"\(.*\)\"$/  version '\1'/" Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'expected a double-quoted version literal'
+
 sed 's/bin.install "busbar"/bin.install "bubsar"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'def install must call bin.install "busbar"'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
@@ -139,5 +142,16 @@ awk '
   { print }
 ' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 reject 'FAIL: Formula/busbar-admin.rb: unsupported depends_on arch constraint'
+
+sed '/depends_on arch:/s/:x86_64.*/:x86_64, arch: :arm64/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'duplicate depends_on keyword arch:'
+
+sed '/depends_on arch:/s/:x86_64.*/:x86_64, build: true, build: false/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'duplicate depends_on keyword build:'
+
+for modifier in 'if enabled' 'unless disabled'; do
+  sed "/depends_on arch:/s/:x86_64.*/:x86_64 $modifier/" Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+  reject 'architecture dependency must be a standalone declaration'
+done
 
 echo "check_formulae self-test OK"
