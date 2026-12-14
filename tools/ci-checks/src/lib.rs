@@ -114,13 +114,18 @@ fn lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
 
 // Byte span of the quoted value, relative to the trimmed code slice.
 fn version_value(code: &str) -> Option<(usize, usize)> {
-    let prefix = "version \"";
-    let rest = code.strip_prefix(prefix)?;
+    let arguments = code.strip_prefix("version")?;
+    let quoted = arguments.trim_start_matches([' ', '\t']);
+    if quoted.len() == arguments.len() {
+        return None;
+    }
+    let rest = quoted.strip_prefix('"')?;
+    let start = code.len() - rest.len();
     let end = rest.find('"')?;
     if end == 0 || end + 1 != rest.len() {
         return None;
     }
-    Some((prefix.len(), prefix.len() + end))
+    Some((start, start + end))
 }
 
 fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
@@ -591,6 +596,15 @@ fn assignment_local(lhs: &str) -> Option<&str> {
     }
 }
 
+fn formal_parameter(tail: &str) -> Option<&str> {
+    let name = tail
+        .trim_start()
+        .trim_start_matches(['*', '&'])
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()?;
+    name.starts_with(|c: char| c.is_lowercase() || c == '_').then_some(name)
+}
+
 fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     if code.strip_prefix("url").is_some_and(|tail| {
         tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
@@ -687,10 +701,20 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
-        let def_header = line
-            .trim_start()
-            .strip_prefix("def")
+        let def_header = (!continued_literal)
+            .then_some(line)
+            .map(str::trim_start)
+            .and_then(|code| code.strip_prefix("def"))
             .filter(|rest| rest.starts_with([' ', '\t']));
+        let parameter_list_start = def_header.and_then(|header| {
+            let (method, tail) = header.split_once('(')?;
+            let method = method.trim();
+            (!method.is_empty() && !method.contains(char::is_whitespace))
+                .then_some(line.len() - tail.len() - 1)
+        });
+        let mut method_locals = BTreeSet::new();
+        let mut in_parameters = false;
+        let mut parameter_bracket_depth = 0usize;
         let mut paren_depth = 0usize;
         let mut separators = Vec::new();
         let mut block_keywords = Vec::new();
@@ -759,8 +783,28 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 resumed_at.get_or_insert(i);
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
-                    b'(' => paren_depth += 1,
-                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b'(' => {
+                        paren_depth += 1;
+                        if parameter_list_start == Some(i) && paren_depth == 1 {
+                            in_parameters = true;
+                            method_locals.extend(formal_parameter(&line[i + 1..]));
+                        }
+                    }
+                    b')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        if paren_depth == 0 {
+                            in_parameters = false;
+                        }
+                    }
+                    b'[' if in_parameters => parameter_bracket_depth += 1,
+                    b']' if in_parameters => {
+                        parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
+                    }
+                    b',' if in_parameters && paren_depth == 1 && parameter_bracket_depth == 0
+                        && brace_depth == line_brace_depth =>
+                    {
+                        method_locals.extend(formal_parameter(&line[i + 1..]));
+                    }
                     b';' if (paren_depth == 0 && brace_depth == line_brace_depth)
                         || (has_expression_opener
                             && closes_block(
@@ -781,13 +825,23 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             {
                                 endless_body_start = Some(i + 1);
                             }
+                        } else if def_header.is_some() {
+                            method_locals.extend(assignment_local(&line[..i]));
                         } else if let Some(name) = assignment_local(&line[..i]) {
                             local_scopes.last_mut().unwrap().insert(name);
                         }
                     }
                     b'{' => brace_depth += 1,
                     b'}' => brace_depth = brace_depth.saturating_sub(1),
-                    b'/' if regex_opener(&line[..i], &bytes[i + 1..], local_scopes.last().unwrap()) => {
+                    b'/' if regex_opener(
+                        &line[..i],
+                        &bytes[i + 1..],
+                        if def_header.is_some() {
+                            &method_locals
+                        } else {
+                            local_scopes.last().unwrap()
+                        },
+                    ) => {
                         regex_class = Some(false);
                     }
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
@@ -887,7 +941,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         let lexical = matches!(kind, BlockKind::Formula | BlockKind::LexicalScope);
                         lexical_blocks.push(lexical);
                         if lexical {
-                            local_scopes.push(BTreeSet::new());
+                            let locals = if endless_body_start.is_none() {
+                                std::mem::take(&mut method_locals)
+                            } else {
+                                BTreeSet::new()
+                            };
+                            local_scopes.push(locals);
                         }
                     }
                     BlockEvent::Close => {
@@ -2785,6 +2844,47 @@ mod tests {
             assert_eq!(
                 fs::read_to_string(path).unwrap(),
                 insert(formula("1.5.6", &two('c', 'd')))
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_method_parameters_are_local_operands_for_division() {
+        let dir = Dir::new("ruby-parameter-division");
+        let insert = |source: String| {
+            source.replace(
+                "  on_linux do",
+                concat!(
+                    "  def half(count)\n    count /2\n  end\n",
+                    "  def ratio(total, units = [1, 2].size)\n    total /units\n    units /2\n  end\n",
+                    "  on_linux do",
+                ),
+            )
+        };
+        let original = insert(formula("1.5.5", &two('a', 'b')));
+        assert!(is_newer(&original, "1.5.6").unwrap());
+        let path = dir.write(&original);
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            insert(formula("1.5.6", &two('c', 'd')))
+        );
+    }
+
+    #[test]
+    fn version_rewrite_preserves_horizontal_whitespace() {
+        for whitespace in ["  ", "\t", " \t "] {
+            let dir = Dir::new("version-whitespace");
+            let with_spacing = |version, shas: &[String]| {
+                formula(version, shas).replace("  version ", &format!("  version{whitespace}"))
+            };
+            let original = with_spacing("1.5.5", &two('a', 'b'));
+            assert!(is_newer(&original, "1.5.10").unwrap());
+            let path = dir.write(&original);
+            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.10")).unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                with_spacing("1.5.10", &two('c', 'd'))
             );
         }
     }

@@ -97,19 +97,27 @@ reject 'expected one class-level stable url followed by a literal sha256'
 sed 's@github.com/GetBusbar/busbar/archive/@github.com/example/busbar/archive/@' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected the approved GetBusbar/busbar stable source archive URL'
-sed '/^  sha256 /y/abcdef/ABCDEF/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+ruby -pe 'sub(/^  sha256 "([0-9a-f]{64})"$/) { %{  sha256 "#{$1.upcase}"} }' \
+  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
 
-awk '
+archive_version=$(sed -nE 's@^  url "https://github\.com/GetBusbar/busbar/archive/refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz"$@\1@p' core-submission/busbar.rb)
+[ -n "$archive_version" ] || { echo 'FAIL: could not extract source archive version' >&2; exit 1; }
+mismatch_version=9.9.9
+if [ "$archive_version" = "$mismatch_version" ]; then
+  mismatch_version=0.0.0
+fi
+
+awk -v version="$archive_version" '
   { print }
-  /^  sha256 / { print "  version \"1.5.5\"" }
+  /^  sha256 / { print "  version \"" version "\"" }
 ' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
-sed 's/^  version "1\.5\.5"$/  version "9.9.9"/' \
+sed "s/^  version \".*\"$/  version \"$mismatch_version\"/" \
   "$tmp/core-submission/busbar.rb" > "$tmp/source-mismatched-version.rb"
 mv "$tmp/source-mismatched-version.rb" "$tmp/core-submission/busbar.rb"
-reject 'explicit version 9.9.9 does not match source archive version 1.5.5'
+reject "explicit version $mismatch_version does not match source archive version $archive_version"
 
 sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
@@ -119,6 +127,12 @@ reject 'source formula test block must assert_match against shell_output("#{bin}
 sed 's@assert_match expected,@assert_match //,@' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'with an anchored version regex'
+sed 's/version\.head? ? .* : \(.*\)$/\1/; /expected = /i\
+    head = version.head?
+' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'with an anchored version regex'
+sed 's/(?=\\s|\\z)/\\b/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'with an anchored version regex'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \
@@ -126,14 +140,17 @@ awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 
 reject 'incorrect platform archive set'
 
 awk '
-  { print }
   /url.*aarch64-apple-darwin/ { url = $0; duplicate = 1 }
   duplicate && /sha256 / {
+    sub(/"[^"]*"$/, "\"1111111111111111111111111111111111111111111111111111111111111111\"")
+    print
     print url
-    gsub(/[0-9a-f]"/, "0\"")
+    sub(/"[^"]*"$/, "\"2222222222222222222222222222222222222222222222222222222222222222\"")
     print
     duplicate = 0
+    next
   }
+  { print }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'duplicate archive URL'
 
