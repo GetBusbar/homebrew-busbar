@@ -4792,7 +4792,7 @@ mod tests {
     #[test]
     fn tab_delimited_formula_class_recognizes_version_and_targets() {
         let dir = Dir::new("tab-class");
-        let source = include_str!("../../../Formula/busbar.rb")
+        let source = include_str!("../tests/golden/6c97aa5/after.rb")
             .replacen("class Busbar < Formula", "class\tBusbar < Formula", 1);
         assert_eq!(formula_version(&source).unwrap(), Some("1.5.5"));
         verify_formula(&source).unwrap();
