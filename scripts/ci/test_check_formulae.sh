@@ -31,6 +31,7 @@ mkdir -p "$tmp/bin"
 cat > "$tmp/bin/set-shas" <<'EOF'
 #!/bin/sh
 set -eu
+[ "${FAIL_SET_SHAS:-0}" -eq 0 ] || exit 42
 [ "$#" -eq 6 ] && [ "$2" = --check-shas ] &&
   [ "$3" = --checksums ] && [ "$5" = --expected-version ] || exit 1
 case "$1" in
@@ -48,6 +49,16 @@ chmod +x "$tmp/bin/set-shas"
     sh "$repo/scripts/ci/check_formulae.sh"
 ) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
+(
+  export PATH="$tmp/bin:$PATH" FAIL_SET_SHAS=1
+  export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3
+  reject 'Formula/busbar.rb: release checksum verification'
+)
+
+sed 's/brew upgrade busbar$/brew upgrade busbar typo/' README.md > "$tmp/README.md"
+reject 'README brew upgrade targets'
+cp README.md "$tmp/README.md"
+
 for formula in Formula/busbar.rb core-submission/busbar.rb; do
   sed "/shell_output/s/\"/'/g" "$formula" > "$tmp/$formula"
   case "$formula" in
@@ -312,6 +323,18 @@ for key in ':"arch" =>' ":'arch' =>" '"arch":' "'arch':"; do
 done
 sed 's/depends_on arch: :x86_64/depends_on({ arch: :x86_64 })/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+awk '
+  /depends_on arch:/ { print "    depends_on(**{\n      arch: :arm64\n    })" }
+  { print }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'unsupported depends_on arguments'
+for dependency in 'depends_on(*[:linux])' 'depends_on({ **requirements })' 'depends_on platform'; do
+  awk -v dependency="$dependency" '
+    /depends_on arch:/ { print "    " dependency }
+    { print }
+  ' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+  reject 'unsupported depends_on arguments'
+done
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
 awk '
@@ -390,6 +413,16 @@ awk '
   { print }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'def install must call bin.install "busbar"'
+awk '
+  { print }
+  /bin\.install "busbar"/ { print "  ensure\n    raise \"boom\"" }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'def install must not use rescue, else, or ensure clauses'
+awk '
+  { print }
+  /assert_match/ { print "  rescue\n    raise \"boom\"\n  else\n    raise \"boom\"" }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'test block must not use rescue, else, or ensure clauses'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 sed '/system "cargo", "install"/s/$/, "--root", "wrong-dir"/' \

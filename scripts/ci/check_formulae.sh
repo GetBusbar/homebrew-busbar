@@ -78,18 +78,18 @@ if [ "${BUSBAR_ADMIN_SHA256SUMS+x}" = x ]; then
 fi
 ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 upgrades=$(grep_allow_no_match -o 'brew upgrade[^#]*' README.md)
-targets=$(awk 'NF {print $3}' <<EOF
+targets=$(awk 'NF {
+  for (i = 3; i <= NF; i++) printf "%s%s", (i == 3 ? "" : " "), $i
+  printf "\n"
+}' <<EOF
 $upgrades
 EOF
 )
-sorted=$(sort <<EOF
+u=$(sort <<EOF
 $targets
 EOF
 )
-u=$(awk 'NF {printf "%s ", $0}' <<EOF
-$sorted
-EOF
-)
-[ "$u" = "busbar busbar-admin " ] || err "README brew upgrade targets: '$u'"
+[ "$u" = "busbar
+busbar-admin" ] || err "README brew upgrade targets: '$u'"
 [ "$fail" -eq 0 ] && echo "formula checks OK"
 exit "$fail"
