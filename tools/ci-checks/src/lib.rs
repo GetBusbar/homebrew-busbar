@@ -112,17 +112,15 @@ fn lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-// Byte span of the quoted value of a `version "X"` line, relative to the line.
-fn version_value(line: &str) -> Option<(usize, usize)> {
-    let trimmed = line.trim_start();
-    let lead = line.len() - trimmed.len();
+// Byte span of the quoted value, relative to the trimmed code slice.
+fn version_value(code: &str) -> Option<(usize, usize)> {
     let prefix = "version \"";
-    let rest = trimmed.strip_prefix(prefix)?;
+    let rest = code.strip_prefix(prefix)?;
     let end = rest.find('"')?;
-    if end == 0 || !rest[end + 1..].chars().all(|c| c == ' ' || c == '\t') {
+    if end == 0 || end + 1 != rest.len() {
         return None;
     }
-    Some((lead + prefix.len(), lead + prefix.len() + end))
+    Some((prefix.len(), prefix.len() + end))
 }
 
 fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
@@ -132,6 +130,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     for CodeLine {
         start,
         line,
+        code,
         brace_depth,
         events,
         version_call,
@@ -142,9 +141,10 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
             if formula_body != Some((depth, brace_depth)) {
                 return Err("nested version declaration in the formula class body".to_string());
             }
-            let (from, to) = version_value(line)
+            let (from, to) = version_value(code)
                 .ok_or_else(|| "expected a standalone literal formula version".to_string())?;
-            spans.push((start + from, start + to));
+            let code_start = start + line.len() - line.trim_start().len();
+            spans.push((code_start + from, code_start + to));
         }
         for event in events {
             match event {
@@ -1919,6 +1919,20 @@ mod tests {
     }
 
     #[test]
+    fn updates_version_with_an_inline_comment() {
+        let dir = Dir::new("version-comment");
+        let original = formula("1.5.5", &two('a', 'b'))
+            .replace("version \"1.5.5\"", "version \"1.5.5\" # stable");
+        let path = dir.write(&original);
+
+        assert!(is_newer(&original, "1.5.6").unwrap());
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        let expected = formula("1.5.6", &two('c', 'd'))
+            .replace("version \"1.5.6\"", "version \"1.5.6\" # stable");
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
     fn rejects_update_that_grows_formula_past_the_read_limit() {
         let dir = Dir::new("oversized-update");
         let mut original = formula("1.0.0", &two('a', 'b'));
@@ -1954,11 +1968,13 @@ mod tests {
         let dir = Dir::new("reuse");
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
-        assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'a'), Some("1.0.1")).unwrap_err(),
-            "a new release cannot reuse the previous release's checksums"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        for (mac, linux) in [('c', 'a'), ('c', 'b'), ('a', 'd')] {
+            assert_eq!(
+                update(&dir.0, &path, &exact_two(mac, linux), Some("1.0.1")).unwrap_err(),
+                "a new release cannot reuse the previous release's checksums"
+            );
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        }
     }
 
     #[test]
@@ -2357,22 +2373,40 @@ mod tests {
     #[test]
     fn rejects_nested_formula_version_declarations() {
         let source = formula("1.5.5", &two('a', 'b'));
-        for nested in [
-            source.replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
-            source.replace("  on_linux do", "  on_linux do; version(\"0.2.3\")"),
-            source.replace(
-                "  version \"1.5.5\"",
-                "  if true; if true\n  end\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+        let nested_msg = "nested version declaration in the formula class body";
+        let standalone_msg = "expected a standalone literal formula version";
+        for (nested, message) in [
+            (
+                source.replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
+                nested_msg,
             ),
-            source.replace(
-                "  version \"1.5.5\"",
-                "  label = if cond\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+            (
+                source.replace("  on_linux do", "  on_linux do; version(\"0.2.3\")"),
+                standalone_msg,
+            ),
+            (
+                source
+                    .replace("  version \"1.5.5\"\n", "")
+                    .replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
+                nested_msg,
+            ),
+            (
+                source.replace(
+                    "  version \"1.5.5\"",
+                    "  if true; if true\n  end\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+                ),
+                nested_msg,
+            ),
+            (
+                source.replace(
+                    "  version \"1.5.5\"",
+                    "  label = if cond\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+                ),
+                nested_msg,
             ),
         ] {
-            assert_eq!(
-                is_newer(&nested, "1.5.6").unwrap_err(),
-                verify_formula(&nested).unwrap_err()
-            );
+            assert_eq!(is_newer(&nested, "1.5.6").unwrap_err(), message);
+            assert_eq!(verify_formula(&nested).unwrap_err(), message);
         }
     }
 
@@ -2601,6 +2635,26 @@ mod tests {
             fs::read_to_string(path).unwrap(),
             formula("1.0.1", &two('c', 'd'))
         );
+    }
+
+    #[test]
+    fn rejects_directory_style_formula_paths() {
+        let dir = Dir::new("directory-style-path");
+        fs::create_dir(dir.0.join("Formula")).unwrap();
+        let original = formula("1.0.0", &two('a', 'b'));
+        let path = dir.write_named("Formula/busbar.rb", &original);
+
+        for arg in ["Formula/busbar.rb/", "Formula/busbar.rb/."] {
+            let error = update(
+                &dir.0,
+                Path::new(arg),
+                &exact_two('c', 'd'),
+                Some("1.0.1"),
+            )
+            .unwrap_err();
+            assert_eq!(error, format!("{arg}: expected a regular file path"));
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        }
     }
 
     #[test]

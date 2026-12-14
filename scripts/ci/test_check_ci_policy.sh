@@ -213,6 +213,12 @@ job:
     hours'
 YAML
 
+reject 'include is not allowed: included jobs bypass the timeout/tag policy' <<'YAML'
+include:
+  - local: jobs.yml
+job: {timeout: 3h}
+YAML
+
 sh "$checker" /dev/stdin <<'YAML'
 default:
   timeout: "3 hours"
@@ -236,6 +242,10 @@ native-job:
       tags: [native]
       ? scalar text
       : scalar text
+    - &body |
+      ? help
+    - !!str >-
+      ? help
 flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
 matrix-job:
   timeout: 3h

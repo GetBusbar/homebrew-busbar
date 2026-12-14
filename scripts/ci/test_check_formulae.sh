@@ -75,6 +75,11 @@ awk '
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'unvalidated url declarations outside modeled platform blocks'
 
+sed '$i\
+  sha256("0000000000000000000000000000000000000000000000000000000000000000")
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'unvalidated sha256 declarations outside modeled url/sha256 pairs'
+
 sed 's/^  version ".*"/  version "01.5.5"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected a stable release version MAJOR.MINOR.PATCH'
 
@@ -85,6 +90,11 @@ sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-
 reject 'def install must call system "cargo", "install", *std_cargo_args'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 sed '/^  url /d; /^  sha256 /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'expected one class-level stable url followed by a literal sha256'
+sed 's@github.com/GetBusbar/busbar/archive/@github.com/example/busbar/archive/@' \
+  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'expected the approved GetBusbar/busbar stable source archive URL'
+sed '/^  sha256 /y/abcdef/ABCDEF/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
@@ -123,5 +133,11 @@ awk '
 sed 's/depends_on arch: :x86_64/depends_on arch: :arm64/' "$tmp/Formula/busbar-admin.rb" > "$tmp/mismatch.rb"
 mv "$tmp/mismatch.rb" "$tmp/Formula/busbar-admin.rb"
 reject 'does not match enclosing platform'
+
+awk '
+  /depends_on arch:/ { print "    depends_on arch: foo" }
+  { print }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'FAIL: Formula/busbar-admin.rb: unsupported depends_on arch constraint'
 
 echo "check_formulae self-test OK"

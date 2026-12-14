@@ -144,10 +144,11 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
     in_variables = in_variables || key == "variables"
     role = "other"
     if (parent == "root") {
-        if (key == "default") {
+        if (key == "include") {
+            fail("include is not allowed: included jobs bypass the timeout/tag policy")
+        } else if (key == "default") {
             role = "default"
-        }
-        else if (key !~ /^(include|stages|types|variables|workflow|spec|image|services|cache|before_script|after_script)$/) {
+        } else if (key !~ /^(stages|types|variables|workflow|spec|image|services|cache|before_script|after_script)$/) {
             job = key
             jobs[job] = FNR
             role = "job"
@@ -454,7 +455,7 @@ BEGIN {
         indent += RLENGTH
         s = substr(s,RLENGTH+1)
         if (explicit_mapping(s)) next
-        if (s ~ /^[|>][0-9+-]*$/) {
+        if (properties(s) ~ /^[|>][0-9+-]*$/) {
             block_indent = dash_indent
             next
         }
