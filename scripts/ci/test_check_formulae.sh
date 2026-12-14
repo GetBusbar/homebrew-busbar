@@ -99,6 +99,16 @@ sed 's@github.com/GetBusbar/busbar/archive/@github.com/example/busbar/archive/@'
 reject 'expected the approved GetBusbar/busbar stable source archive URL'
 sed '/^  sha256 /y/abcdef/ABCDEF/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
+
+awk '
+  { print }
+  /^  sha256 / { print "  version \"1.5.5\"" }
+' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+
+sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
+  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'source formula test block must call version.head?'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \

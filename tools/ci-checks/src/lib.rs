@@ -490,12 +490,14 @@ struct PercentLiteral {
     open: u8,
     close: u8,
     depth: usize,
+    interpolated: bool,
 }
 
 fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)> {
     let mut offset = 1;
+    let kind = *bytes.get(offset)?;
     let typed = matches!(
-        *bytes.get(offset)?,
+        kind,
         b'q' | b'Q' | b'w' | b'W' | b'i' | b'I' | b'r' | b's' | b'x'
     );
     if typed {
@@ -525,6 +527,7 @@ fn percent_opener(bytes: &[u8], prefix: &str) -> Option<(PercentLiteral, usize)>
             open,
             close,
             depth: 1,
+            interpolated: !typed || matches!(kind, b'Q' | b'W' | b'I' | b'r' | b'x'),
         },
         offset + 1,
     ))
@@ -701,6 +704,22 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut i = 0;
         while i < bytes.len() {
             let byte = bytes[i];
+            if bytes[i..].starts_with(b"#{")
+                && (quote.is_some_and(|delimiter| delimiter != b'\'')
+                    || percent.as_ref().is_some_and(|literal| literal.interpolated)
+                    || regex_class.is_some())
+            {
+                // Keep interpolation contents from changing the enclosing literal state.
+                let body = &bytes[i + 2..];
+                let end = body
+                    .iter()
+                    .position(|byte| matches!(*byte, b'}' | b'"' | b'\'' | b'`' | b'{' | b'#'));
+                let Some(end) = end.filter(|&end| body[end] == b'}') else {
+                    return Err("unsupported Ruby interpolation".to_string());
+                };
+                i += end + 3;
+                continue;
+            }
             if let Some(in_class) = &mut regex_class {
                 match byte {
                     b'\\' => {
@@ -1309,8 +1328,8 @@ fn update_with_temp(
     }
 
     let formula = root.confine(path)?;
-    let _lock = formula.lock()?;
-    let input = formula.open()?;
+    let lock = formula.lock()?;
+    let input = formula.open_for_update(&lock)?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
     let (source, trailing) = formula_text(&bytes)?;
     let mut source = source.to_owned();
@@ -2656,6 +2675,34 @@ mod tests {
     }
 
     #[test]
+    fn complex_literal_interpolation_rejects_verification_and_updates() {
+        let dir = Dir::new("complex-interpolation");
+        for literal in [
+            r#"X = "#{\"}""#,
+            "X = `#{'value'}`",
+            r#"X = %Q(#{'value'})"#,
+            r#"X = %W(#{'value'})"#,
+            r#"X = %I(#{'value'})"#,
+            r#"X = %x(#{'value'})"#,
+            r#"X = %r(#{'value'})"#,
+            r#"X = /#{'value'}/"#,
+            r#"X = "#{ { key: value } }""#,
+            r#"X = "#{value # comment}""#,
+        ] {
+            let original = format!("{literal}\n# don't\n{}", formula("1.5.5", &two('a', 'b')));
+            let path = dir.write(&original);
+            let expected = "unsupported Ruby interpolation";
+            assert_eq!(verify_formula(&original).unwrap_err(), expected, "{literal}");
+            assert_eq!(
+                update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+                expected,
+                "{literal}"
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn unterminated_percent_literals_reject_version_checks_and_updates() {
         let dir = Dir::new("unterminated-percent");
         let original = format!("{}\n%r/unterminated", formula("1.5.5", &two('a', 'b')));
@@ -2704,6 +2751,21 @@ mod tests {
         fs::write(&path, with_data("1.5.5", &two('a', 'b'))).unwrap();
         update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
         assert_eq!(fs::read(path).unwrap(), with_data("1.5.6", &two('c', 'd')));
+    }
+
+    #[test]
+    fn update_rejects_the_directory_lock_as_a_formula() {
+        let dir = Dir::new("lock-as-formula");
+        let original = formula("1.5.5", &two('a', 'b'));
+        let path = dir.write_named(".set-shas.lock", &original);
+        let before = fs::metadata(&path).unwrap();
+
+        let err = update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err();
+        assert!(err.contains("cannot update the directory lock file"), "{err}");
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert!(dir.leftovers().is_empty());
     }
 
     #[test]
