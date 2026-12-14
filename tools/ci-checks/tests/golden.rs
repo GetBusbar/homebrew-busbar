@@ -153,9 +153,17 @@ fn live_tap_formulae_have_valid_arch_url_bindings() {
     );
 
     let admin_src = fs::read_to_string(repo_root.join("Formula/busbar-admin.rb")).unwrap();
+    let version = admin_src
+        .lines()
+        .find_map(|line| line.strip_prefix("  version \"")?.strip_suffix('"'))
+        .unwrap();
     let admin_assets = verify_formula(&admin_src).unwrap();
-    assert_eq!(admin_assets.len(), 3);
-    assert!(admin_assets[0].ends_with("-aarch64-apple-darwin.tar.gz"));
-    assert!(admin_assets[1].ends_with("-x86_64-apple-darwin.tar.gz"));
-    assert!(admin_assets[2].ends_with("-x86_64-unknown-linux-gnu.tar.gz"));
+    assert_eq!(
+        admin_assets,
+        vec![
+            format!("busbar-admin-v{version}-aarch64-apple-darwin.tar.gz"),
+            format!("busbar-admin-v{version}-x86_64-apple-darwin.tar.gz"),
+            format!("busbar-admin-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
+        ]
+    );
 }

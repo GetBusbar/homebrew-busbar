@@ -122,7 +122,12 @@ function explicit_mapping(s) {
     fail("explicit YAML mapping syntax is not allowed")
     return 1
 }
-function mapping(s, indent, in_flow, in_variables,    n,key,value,first,key_tagged,policy) {
+# Carry timeout policy context only through direct job/default/inherit mappings.
+function block_parent(indent) {
+    while (block_depth && block_key_indent[block_depth] >= indent) block_depth--
+    return block_role[block_depth]
+}
+function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,key_tagged,policy,role) {
     s = properties(s)
     if (explicit_mapping(s)) return
     key_tagged = tagged
@@ -135,6 +140,39 @@ function mapping(s, indent, in_flow, in_variables,    n,key,value,first,key_tagg
     value = properties(trim(substr(s,n+1)))
     policy = !in_variables
     in_variables = in_variables || key == "variables"
+    role = "other"
+    if (parent == "root") {
+        if (key == "default") {
+            default_timeout = 0
+            role = "default"
+        }
+        else if (key !~ /^\./ && key !~ /^(include|stages|types|variables|workflow|spec|image|services|cache|before_script|after_script)$/) {
+            job = key
+            jobs[job] = FNR
+            role = "job"
+            job_timeout[job] = 0
+            # An unresolved job alias may supply its own timeout or inherit setting.
+            disables_default[job] = value ~ /^\*/ || tagged
+        }
+    } else if (parent == "job" && key == "inherit") {
+        role = "inherit"
+        if (value ~ /^\*/ || tagged || key_tagged) disables_default[job] = 1
+    } else if (parent == "inherit" && key == "default") {
+        disables_default[job] = value !~ /^(true|True|TRUE)$/ || tagged || key_tagged
+        if (value ~ /^\[/ && !tagged && !key_tagged) {
+            flow_list(substr(value,2), 1)
+            if (in_flow && list_flow) fail("incomplete flow inherit.default")
+        } else if (value == "" && !in_flow && !tagged && !key_tagged) {
+            inherit_list_indent = indent
+        }
+    }
+    if (key == "<<" && parent ~ /^(root|default|job|inherit)$/) {
+        fail("YAML merges are not allowed in timeout policy mappings")
+    }
+    if (!in_flow && value == "") {
+        block_key_indent[++block_depth] = indent
+        block_role[block_depth] = role
+    }
     if (key == "variables" && value == "" && !in_flow && variables_indent < 0)
         variables_indent = indent
     if (policy && (key == "timeout" || key == "tags") && (key_tagged || tagged)) {
@@ -142,12 +180,14 @@ function mapping(s, indent, in_flow, in_variables,    n,key,value,first,key_tagg
         return
     }
     if (policy && key == "timeout") {
+        if (parent == "job") job_timeout[job] = 1
+        else if (parent == "default") default_timeout = 1
         if (value == "" && !in_flow) timeout_indent = indent
         else timeout(value)
     } else if (policy && key == "tags") {
         if (substr(value,1,1) == "[") {
-            flow_tags(substr(value,2))
-            if (in_flow && tag_flow) fail("incomplete flow tags")
+            flow_list(substr(value,2), 0)
+            if (in_flow && list_flow) fail("incomplete flow tags")
         } else if (value == "" && !in_flow) {
             tag_indent = indent
             block_tags = 0
@@ -156,9 +196,10 @@ function mapping(s, indent, in_flow, in_variables,    n,key,value,first,key_tagg
     } else if (value ~ /^[|>][0-9+-]*$/ && !in_flow) {
         block_indent = indent
     } else if (substr(value,1,1) == "{") {
-        if (!flow_map(substr(value,2), in_variables) && !in_flow) {
+        if (!flow_map(substr(value,2), in_variables, role) && !in_flow) {
             map_buffer = substr(value,2) "\n"
             map_in_variables = in_variables
+            map_role = role
         }
     } else if (!in_flow && starts_quoted_scalar(value)) {
         scalar_quote = substr(value,1,1)
@@ -175,25 +216,31 @@ function reject_multiline_quote(s,    newline) {
     fail("multiline quoted scalars are not allowed in runner tags/timeout")
     return 1
 }
-function flow_tags(s,    n,c,item) {
-    tag_flow = 1
+function inherit_item(s) {
+    s = properties(trim(s))
+    if (!tagged && scalar(s) == "timeout") disables_default[job] = 0
+}
+function flow_list(s, inheritance,    n,c,item) {
+    list_flow = 1
+    list_inheritance = inheritance
     while ((n = delimiter(s, ",]"))) {
         c = substr(s,n,1)
-        item = trim(tag_buffer " " substr(s,1,n-1))
-        tag_buffer = ""
-        if (item != "" || c == ",") tag_item(item)
+        item = trim(list_buffer " " substr(s,1,n-1))
+        list_buffer = ""
+        if (inheritance) inherit_item(item)
+        else if (item != "" || c == ",") tag_item(item)
         s = substr(s,n+1)
         if (c == "]") {
-            tag_flow = 0
+            list_flow = 0
             return s
         }
     }
-    tag_buffer = trim(tag_buffer " " s)
-    if (reject_multiline_quote(properties(tag_buffer))) tag_flow = 0
+    list_buffer = trim(list_buffer " " s)
+    if (reject_multiline_quote(properties(list_buffer))) list_flow = 0
     return ""
 }
 # Split flow mappings at their own commas, keeping nested collections intact.
-function flow_map(s, in_variables,    i,n,c,depth,start) {
+function flow_map(s, in_variables, parent,    i,n,c,depth,start,count,entries,j) {
     depth = 0
     start = 1
     for (i = 1; i <= length(s);) {
@@ -202,8 +249,11 @@ function flow_map(s, in_variables,    i,n,c,depth,start) {
         i += n-1
         c = substr(s,i,1)
         if ((c == "," || c == "}") && depth == 0) {
-            mapping(trim(substr(s,start,i-start)), 0, 1, in_variables)
-            if (c == "}") return 1
+            entries[++count] = trim(substr(s,start,i-start))
+            if (c == "}") {
+                for (j = 1; j <= count; j++) mapping(entries[j], 0, 1, in_variables, parent)
+                return 1
+            }
             start = i+1
         } else if (c == "[" || c == "{") depth++
         else if (c == "]" || c == "}") depth--
@@ -215,6 +265,9 @@ BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
     tag_indent = timeout_indent = block_indent = variables_indent = -1
+    inherit_list_indent = -1
+    block_depth = 0
+    block_role[0] = "root"
 }
 {
     if (scalar_quote != "") {
@@ -229,17 +282,29 @@ BEGIN {
         if (indent > block_indent) next
         block_indent = -1
     }
-    if (tag_flow) {
-        flow_tags(s)
+    if (list_flow) {
+        flow_list(s, list_inheritance)
         next
     }
     if (map_buffer != "") {
         map_buffer = map_buffer s
-        if (flow_map(map_buffer, map_in_variables)) map_buffer = ""
+        if (flow_map(map_buffer, map_in_variables, map_role)) map_buffer = ""
         else map_buffer = map_buffer "\n"
         next
     }
     if (explicit_mapping(s)) next
+    if (inherit_list_indent >= 0) {
+        if (indent >= inherit_list_indent && s ~ /^-[[:space:]]/) {
+            inherit_item(substr(s,2))
+            next
+        }
+        if (indent > inherit_list_indent && s ~ /^\[/) {
+            inherit_list_indent = -1
+            flow_list(substr(s,2), 1)
+            next
+        }
+        inherit_list_indent = -1
+    }
     if (indent <= variables_indent) variables_indent = -1
     if (timeout_indent >= 0) {
         if (indent > timeout_indent) {
@@ -262,13 +327,15 @@ BEGIN {
         if (tagged) fail("explicit YAML tags are not allowed on tags")
         if (substr(value,1,1) == "[") {
             tag_indent = -1
-            flow_tags(substr(value,2))
+            flow_list(substr(value,2), 0)
             next
         }
     }
     if (tag_indent >= 0 && !block_tags) fail("tags must be a flow list or block list")
     tag_indent = -1
+    parent = block_parent(indent)
     if (s ~ /^-[[:space:]]+/) {
+        parent = "other"
         dash_indent = indent
         match(s,/^-[[:space:]]+/)
         indent += RLENGTH
@@ -284,18 +351,25 @@ BEGIN {
         }
     }
     if (substr(s,1,1) == "{") {
-        if (!flow_map(substr(s,2), variables_indent >= 0)) {
+        if (!flow_map(substr(s,2), variables_indent >= 0, parent)) {
             map_buffer = substr(s,2) "\n"
             map_in_variables = variables_indent >= 0
+            map_role = parent
         }
-    } else mapping(s, indent, 0, variables_indent >= 0)
+    } else mapping(s, indent, 0, variables_indent >= 0, parent)
 }
 END {
-    if (tag_flow) fail("unterminated flow tags")
+    if (list_flow) fail(list_inheritance ? "unterminated flow inherit.default" : "unterminated flow tags")
     if (map_buffer != "") fail("unterminated flow mapping")
     if (scalar_quote != "") fail("unterminated quoted scalar")
     if (tag_indent >= 0 && !block_tags) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")
+    for (job in jobs) {
+        if (!job_timeout[job] && (!default_timeout || disables_default[job])) {
+            print FILENAME ":" jobs[job] ": job " job " requires an explicit or inherited timeout of at least 3h"
+            failed = 1
+        }
+    }
     exit failed ? 1 : 0
 }
 ' "${1:-.gitlab-ci.yml}" >&2

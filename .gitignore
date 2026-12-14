@@ -2,6 +2,8 @@
 __pycache__/
 Formula/.*.tmp
 Formula/.*.set-shas.lock
+Formula/.set-shas.lock
+Formula/.set-shas-*.lock
 
 /tools/ci-checks/target
 /.cargo-home

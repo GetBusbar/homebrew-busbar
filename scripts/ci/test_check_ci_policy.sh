@@ -32,6 +32,49 @@ reject timeout <<'YAML'
 job:
   timeout: 2h
 YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+.template:
+  timeout: 3h
+default:
+  retry: 2
+job:
+  extends: .template
+  variables:
+    timeout: 3h
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+job:
+  script: echo ok
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default: {timeout: 3h}
+job:
+  inherit:
+    default: false
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default:
+  timeout: 3h
+job: {inherit: {default: false}}
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default:
+  timeout: 3h
+job: {inherit: {default: [retry, tags]}}
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default:
+  timeout: 3h
+job:
+  inherit:
+    default:
+      - retry
+      - tags
+YAML
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
+default: {timeout: 3h}
+job: {timeout: 2h}
+YAML
 reject 'explicit YAML mapping syntax is not allowed' <<'YAML'
 job:
   ? timeout
@@ -155,9 +198,27 @@ native-job:
       ? scalar text
       : scalar text
 flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
+inherited:
+  script: echo ok
+inherit-all: {inherit: {default: true}}
+flow-whitelist: {inherit: {default: [retry, "timeout"]}}
+block-whitelist:
+  inherit:
+    default:
+      - timeout
+multiline-whitelist:
+  inherit:
+    default: [retry,
+              timeout]
+explicit-override: {inherit: {default: false}, timeout: 4h}
 mirror:
   tags: ["native-protected",
     'linux-protected']
   timeout: 6h
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+.template:
+  script: echo ok
+job: {timeout: 3h}
 YAML
 echo "check_ci_policy self-test OK"

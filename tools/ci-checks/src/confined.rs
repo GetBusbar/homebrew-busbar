@@ -144,16 +144,9 @@ impl Confined {
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
-        // Keep the sidecar inode in place so concurrent callers always lock the same file,
-        // including callers that arrive after the formula has been replaced.
-        // FNV-1a over the native basename keeps the lock name bounded and stable across processes.
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for &byte in self.name.as_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-        let name = CString::new(format!(".set-shas-{hash:016x}.lock"))
-            .expect("lock names contain no NUL");
-        let lock = self.open_regular(&name, O_RDWR | O_CREAT)?;
+        // Keep one lock inode per parent directory so different spellings of a
+        // formula on a case-insensitive filesystem serialize through the same file.
+        let lock = self.open_regular(c".set-shas.lock", O_RDWR | O_CREAT)?;
         #[cfg(test)]
         if let Some(notify) = LOCK_CONTENDED.with(|hook| hook.take()) {
             assert!(matches!(
