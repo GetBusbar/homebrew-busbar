@@ -2678,7 +2678,7 @@ mod tests {
     fn complex_literal_interpolation_rejects_verification_and_updates() {
         let dir = Dir::new("complex-interpolation");
         for literal in [
-            r#"X = "#{\"}""#,
+            r##"X = "#{'"'}""##,
             "X = `#{'value'}`",
             r#"X = %Q(#{'value'})"#,
             r#"X = %W(#{'value'})"#,
@@ -2686,8 +2686,8 @@ mod tests {
             r#"X = %x(#{'value'})"#,
             r#"X = %r(#{'value'})"#,
             r#"X = /#{'value'}/"#,
-            r#"X = "#{ { key: value } }""#,
-            r#"X = "#{value # comment}""#,
+            r##"X = "#{ { key: value } }""##,
+            r##"X = "#{value # comment}""##,
         ] {
             let original = format!("{literal}\n# don't\n{}", formula("1.5.5", &two('a', 'b')));
             let path = dir.write(&original);
