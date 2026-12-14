@@ -2046,14 +2046,7 @@ fn extract_slots(
         if let Some(parsed) = url_line(line) {
             archive_seen = true;
             let raw_url = parsed.ok_or_else(|| "formula has a malformed url line".to_string())?;
-            if let Some(expected_class) = required_class {
-        if !seen_formula_class {
-            return Err(format!(
-                "expected 'class {expected_class} < Formula' for live tap formula"
-            ));
-        }
-    }
-    if pending_url.is_some() {
+            if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
             if !modeled {
@@ -2108,14 +2101,7 @@ fn extract_slots(
             requirements.push((scope, BlockFrame { os, arch }, code));
         }
         for event in events {
-            if let Some(expected_class) = required_class {
-        if !seen_formula_class {
-            return Err(format!(
-                "expected 'class {expected_class} < Formula' for live tap formula"
-            ));
-        }
-    }
-    if pending_url.is_some() {
+            if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
             match event {
@@ -2419,7 +2405,6 @@ fn verify_checksums(
     let formula = root.confine(path)?;
     let input = formula.open()?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
-    check_ruby_syntax(&bytes)?;
     let (source, _) = formula_text(&bytes)?;
     let current_version = formula_version(source)?;
     if let Some(version) = current_version {
@@ -2432,6 +2417,7 @@ fn verify_checksums(
         current_version.is_some(),
         live_tap_identity(root, &input, path),
     )?;
+    check_ruby_syntax(&bytes)?;
     check_release_tag(current_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, checksum_map(checksums)?)?;
     for (slot, expected) in slots.iter().zip(resolved) {
@@ -2484,7 +2470,6 @@ fn update_with_temp(
     let lock = formula.lock()?;
     let input = formula.open_for_update(&lock)?;
     let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
-    check_ruby_syntax(&bytes)?;
     let (source, trailing) = formula_text(&bytes)?;
     let mut source = source.to_owned();
 
@@ -2516,6 +2501,7 @@ fn update_with_temp(
         target_version.is_some(),
         live_tap_identity(root, &input, path),
     )?;
+    check_ruby_syntax(&bytes)?;
     check_release_tag(target_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, map)?;
 
@@ -4030,7 +4016,7 @@ mod tests {
             "    count = 10\n    count /2\n",
             "    n = 10 /2\n    x = 1.5 /2\n    x = 0x10 /2\n    x = 0o10 /2\n    x = 0b10 /2\n    x = 1_000 /2\n",
             "    x = @ivar /2\n    x = @@cvar /2\n    x = $gvar /2\n    x = ?a /2\n",
-            "    assert_match /[a/b]\\/can't\\.connect/im, output\n",
+            "    assert_match /[a\\/b]\\/can't\\.connect/im, output\n",
             "    foo /bar/\n",
             "    puts /foo/\n",
             "    puts /foo\n    url \"ignored\"\n    /\n",
@@ -4871,7 +4857,7 @@ mod tests {
         let dir = Dir::new("search-only");
         fs::create_dir(dir.0.join("Formula")).unwrap();
         fs::create_dir(dir.0.join("release")).unwrap();
-        dir.write_named("Formula/busbar.rb", &formula("1.5.5", &two('a', 'b')));
+        dir.write_named("Formula/tap.rb", &formula("1.5.5", &two('a', 'b')));
         dir.write_named(
             "release/SHA256SUMS",
             &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('a'), hex('b')),
@@ -4884,7 +4870,7 @@ mod tests {
 
         assert_eq!(
             run_in(&dir.0, &args(&[
-                "Formula/busbar.rb", "--check-shas", "--checksums", "release/SHA256SUMS",
+                "Formula/tap.rb", "--check-shas", "--checksums", "release/SHA256SUMS",
                 "--expected-version", "1.5.5", "--release-tag", "v1.5.5",
             ])),
             Ok(String::new())
