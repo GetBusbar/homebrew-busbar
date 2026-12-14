@@ -899,6 +899,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
     let mut heredoc_start = None;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut local_scopes = LocalScopes {
         lexical: vec![BTreeSet::new()],
         ..LocalScopes::default()
@@ -945,6 +947,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         }
         let mut end = line.len();
         let line_brace_depth = brace_depth;
+        let line_paren_depth = paren_depth;
+        let line_bracket_depth = bracket_depth;
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
@@ -960,14 +964,15 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             (!method.is_empty() && !method.contains(char::is_whitespace))
                 .then_some(line.len() - tail.len() - 1)
         });
-        let bare_parameter_start = def_header.and_then(|header| {
+        let bare_parameter_start = def_header
+            .filter(|_| parameter_list_start.is_none())
+            .and_then(|header| {
             let (_, tail) = header.trim_start().split_once(char::is_whitespace)?;
             let tail = tail.trim_start();
             formal_parameter(tail)?;
             Some(line.len() - tail.len())
         });
         let mut method_locals = BTreeSet::new();
-        let mut paren_depth = parameter_paren_depth;
         let dependency = !continued_literal && dependency_tail(line.trim_start()).is_some();
         let mut dependency_brackets = 0usize;
         let mut dependency_splat = false;
@@ -1062,6 +1067,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     bare_parameters = true;
                     parameter_expected = true;
                     parameter_brace_depth = brace_depth;
+                    parameter_paren_depth = paren_depth;
                 }
                 if parameter_expected && !byte.is_ascii_whitespace() && byte != b'#' {
                     let locals = if continued_parameters {
@@ -1135,43 +1141,61 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     }
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => {
-                        paren_depth += 1;
-                        if parameter_list_start == Some(i) && paren_depth == 1 {
+                        if parameter_list_start == Some(i) && !in_parameters {
                             in_parameters = true;
                             parameter_expected = true;
                             parameter_brace_depth = brace_depth;
+                            parameter_paren_depth = paren_depth;
                         }
+                        paren_depth += 1;
                     }
                     b')' => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        if in_parameters && paren_depth == 0 {
+                        if paren_depth == 0 {
+                            return Err("unexpected closing Ruby parenthesis".to_string());
+                        }
+                        paren_depth -= 1;
+                        if in_parameters && paren_depth == parameter_paren_depth {
                             in_parameters = false;
                             parameter_list_end = Some(i + 1);
                         }
                     }
-                    b'[' if in_parameters || bare_parameters => parameter_bracket_depth += 1,
-                    b']' if in_parameters || bare_parameters => {
-                        parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
+                    b'[' => {
+                        bracket_depth += 1;
+                        if in_parameters || bare_parameters {
+                            parameter_bracket_depth += 1;
+                        }
+                        if dependency {
+                            dependency_brackets += 1;
+                        }
                     }
-                    b'[' if dependency => dependency_brackets += 1,
-                    b']' if dependency => {
-                        dependency_brackets = dependency_brackets.saturating_sub(1);
+                    b']' => {
+                        if bracket_depth == 0 {
+                            return Err("unexpected closing Ruby bracket".to_string());
+                        }
+                        bracket_depth -= 1;
+                        if in_parameters || bare_parameters {
+                            parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
+                        }
+                        if dependency {
+                            dependency_brackets = dependency_brackets.saturating_sub(1);
+                        }
                     }
                     b'*' if dependency => dependency_splat = true,
-                    b',' if (in_parameters && paren_depth == 1
-                        || bare_parameters && paren_depth == 0)
+                    b',' if (in_parameters && paren_depth == parameter_paren_depth + 1
+                        || bare_parameters && paren_depth == parameter_paren_depth)
                         && parameter_bracket_depth == 0
                         && brace_depth == parameter_brace_depth =>
                     {
                         parameter_expected = true;
                     }
-                    b';' if (paren_depth == 0 && brace_depth == line_brace_depth)
+                    b';' if (paren_depth == line_paren_depth && brace_depth == line_brace_depth)
                         || (has_expression_opener
                             && closes_block(
                                 line[i + 1..].split([';', '#']).next().unwrap_or("").trim(),
                             )) =>
                     {
-                        if bare_parameters && paren_depth == 0 && parameter_bracket_depth == 0
+                        if bare_parameters && paren_depth == parameter_paren_depth
+                            && parameter_bracket_depth == 0
                             && brace_depth == parameter_brace_depth
                         {
                             bare_parameters = false;
@@ -1214,7 +1238,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         }
                     }
                     b'}' => {
-                        brace_depth = brace_depth.saturating_sub(1);
+                        if brace_depth == 0 {
+                            return Err("unexpected closing Ruby brace".to_string());
+                        }
+                        brace_depth -= 1;
                         if let Some(opener) = local_scopes.braces.pop() {
                             local_scopes.parameters.remove(&opener);
                         }
@@ -1311,17 +1338,15 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             }
             i += 1;
         }
-        if bare_parameters && !parameter_expected && paren_depth == 0
+        if bare_parameters && !parameter_expected && paren_depth == parameter_paren_depth
             && parameter_bracket_depth == 0 && brace_depth == parameter_brace_depth
             && quote.is_none() && percent.is_none() && regex_class.is_none()
         {
             bare_parameters = false;
         }
-        parameter_paren_depth = if in_parameters || bare_parameters {
-            paren_depth
-        } else {
-            0
-        };
+        if !in_parameters && !bare_parameters {
+            parameter_paren_depth = 0;
+        }
         if !continued_literal || resumed_at.is_some_and(|offset| offset < end) {
             let declaration_line = if continued_literal { "" } else { line };
             let code = if continued_literal {
@@ -1389,7 +1414,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 inline_declaration,
                 unsupported_dependency: dependency && (
                     dependency_splat
-                    || paren_depth > parameter_paren_depth
+                    || paren_depth > line_paren_depth
+                    || bracket_depth > line_bracket_depth
                     || brace_depth > line_brace_depth
                     || dependency_brackets > 0
                     || quote.is_some()
@@ -1425,6 +1451,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     }
     if brace_depth != 0 {
         return Err("unclosed Ruby brace".to_string());
+    }
+    if paren_depth != 0 {
+        return Err("unclosed Ruby parenthesis".to_string());
+    }
+    if bracket_depth != 0 {
+        return Err("unclosed Ruby bracket".to_string());
     }
     if in_parameters || bare_parameters {
         return Err("unclosed Ruby method parameter list".to_string());
@@ -1749,24 +1781,51 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
     Ok(())
 }
 
-fn versioned_release_base(value: &str) -> bool {
-    let Some(repo) = value
+fn versioned_release_base_repo(value: &str) -> Option<&str> {
+    let repo = value
         .strip_suffix(".freeze")
         .unwrap_or(value)
         .strip_prefix("\"https://github.com/")
-        .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))
-    else {
-        return false;
-    };
-    repo.split_once('/').is_some_and(|(owner, name)| {
-        [owner, name].iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))?;
+    repo.split_once('/')
+        .filter(|(owner, name)| {
+            [owner, name].iter().all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            })
         })
+        .map(|_| repo)
+}
+
+fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
+    expected_repos.iter().any(|repo| {
+        raw_url
+            .strip_prefix("https://github.com/")
+            .and_then(|rest| rest.strip_prefix(repo))
+            .and_then(|rest| rest.strip_prefix("/releases/download/v#{version}/"))
+            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
     })
 }
+
+fn expected_live_tap_repo(path: &Path) -> Option<&'static str> {
+    let mut parts = path.components().rev();
+    let file = parts.next()?.as_os_str().to_str()?;
+    let parent = parts.next()?.as_os_str().to_str()?;
+    if parent != "Formula" {
+        return None;
+    }
+    match file {
+        "busbar.rb" => Some("GetBusbar/busbar"),
+        "busbar-admin.rb" => Some("GetBusbar/busbar-cli-admin"),
+        _ => None,
+    }
+}
+
+const BUSBAR_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar"];
+const BUSBAR_ADMIN_LIVE_REPOS: [&str; 1] = ["GetBusbar/busbar-cli-admin"];
+const BUSBAR_ADMIN_COMPAT_REPOS: [&str; 2] = ["GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin"];
 
 fn has_versioned_release_path(url: &str) -> bool {
     let path = url.split_once("://").map_or(url, |(_, rest)| {
@@ -1809,6 +1868,7 @@ fn extract_slots(
     source: &str,
     target_version: Option<&str>,
     bind_release_urls: bool,
+    required_repo: Option<&'static str>,
 ) -> Result<Vec<ShaSlot>> {
     let empty = BlockFrame {
         os: None,
@@ -1817,6 +1877,11 @@ fn extract_slots(
     let mut scopes = vec![(0, empty, false)];
     let mut requirements = Vec::new();
     let mut documented_targets = None;
+    let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
+        "GetBusbar/busbar" => &BUSBAR_APPROVED_REPOS[..],
+        "GetBusbar/busbar-cli-admin" => &BUSBAR_ADMIN_LIVE_REPOS[..],
+        _ => unreachable!(),
+    });
     let mut scope = 0;
     let mut pending_url: Option<(String, usize)> = None;
     let mut slots: Vec<ShaSlot> = Vec::new();
@@ -1824,7 +1889,7 @@ fn extract_slots(
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
     let mut formula_scope = None;
     let mut version_seen = false;
-    let mut release_base = None;
+    let mut release_base_repo: Option<Option<&str>> = None;
     let mut base_seen = false;
     let mut archive_seen = false;
 
@@ -1860,13 +1925,22 @@ fn extract_slots(
             );
         }
         base_seen |= base_assignment.is_some();
-        if bind_release_urls && modeled && formula_scope == Some(scope) {
+        if (bind_release_urls || approved_repos.is_some()) && modeled && formula_scope == Some(scope) {
             version_seen |= version_call && version_value(code).is_some();
             if let Some(value) = base_assignment {
                 if !version_seen {
                     return Err("BASE must follow the class-level version declaration".to_string());
                 }
-                release_base = Some(versioned_release_base(value));
+                let parsed_repo = versioned_release_base_repo(value);
+                if let Some(expected_repos) = approved_repos {
+                    if !parsed_repo.is_some_and(|repo| expected_repos.contains(&repo)) {
+                        return Err(format!(
+                            "BASE must reference the approved GitHub release repository ({})",
+                            expected_repos.join(" or ")
+                        ));
+                    }
+                }
+                release_base_repo = Some(parsed_repo);
             }
         }
         if let Some(name) = inline_declaration {
@@ -1916,14 +1990,29 @@ fn extract_slots(
                 );
             }
             let asset = asset_from_url(raw_url, target_version)?;
-            if bind_release_urls {
+            if bind_release_urls || approved_repos.is_some() {
                 if raw_url
                     .strip_prefix("#{BASE}/")
                     .is_some_and(|tail| !tail.contains('/'))
                 {
-                    if release_base != Some(true) {
+                    let Some(Some(repo)) = release_base_repo else {
                         return Err(format!(
                             "archive url '{raw_url}' requires BASE to use #{{version}} in its release path"
+                        ));
+                    };
+                    if let Some(expected_repos) = approved_repos {
+                        if !expected_repos.contains(&repo) {
+                            return Err(format!(
+                                "archive url '{raw_url}' requires BASE to reference the approved GitHub release repository ({})",
+                                expected_repos.join(" or ")
+                            ));
+                        }
+                    }
+                } else if let Some(expected_repos) = approved_repos {
+                    if !approved_release_url(raw_url, expected_repos) {
+                        return Err(format!(
+                            "archive url '{raw_url}' must reference the approved GitHub release repository ({})",
+                            expected_repos.join(" or ")
                         ));
                     }
                 } else if !has_versioned_release_path(raw_url) {
@@ -1959,7 +2048,7 @@ fn extract_slots(
                     if formula_scope == Some(scope) {
                         formula_scope = None;
                         version_seen = false;
-                        release_base = None;
+                        release_base_repo = None;
                     }
                     scope = scopes[scope].0;
                 }
@@ -1980,6 +2069,14 @@ fn extract_slots(
                                 "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
                                 _ => None,
                             });
+                        if required_repo.is_none() {
+                            approved_repos =
+                                formula_class_declaration(code).and_then(|(name, _)| match name {
+                                    "Busbar" => Some(&BUSBAR_APPROVED_REPOS[..]),
+                                    "BusbarAdmin" => Some(&BUSBAR_ADMIN_COMPAT_REPOS[..]),
+                                    _ => None,
+                                });
+                        }
                     }
                     if modeled && matches!(kind, BlockKind::Formula) {
                         formula_scope = Some(scope);
@@ -2012,10 +2109,14 @@ fn extract_slots(
     }
 
     // Generic formulae describe their targets through explicit selectors.
-    let explicit_targets: Vec<_> = slot_scopes
-        .iter()
-        .filter_map(|&scope| scopes[scope].1.os.zip(scopes[scope].1.arch))
-        .collect();
+    let mut explicit_targets = Vec::new();
+    for &scope in &slot_scopes {
+        if let Some(target) = scopes[scope].1.os.zip(scopes[scope].1.arch) {
+            if !explicit_targets.contains(&target) {
+                explicit_targets.push(target);
+            }
+        }
+    }
     let supported = documented_targets.unwrap_or(&explicit_targets);
     for &(scope, requirement, declaration) in &requirements {
         for &(os, arch) in supported {
@@ -2080,7 +2181,7 @@ pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     if let Some(version) = target_version {
         version_tuple(version)?;
     }
-    let slots = extract_slots(source, target_version, false)?;
+    let slots = extract_slots(source, target_version, false, None)?;
     let mut unique_shas: Vec<&str> = slots.iter().map(|s| s.current_sha.as_str()).collect();
     unique_shas.sort_unstable();
     unique_shas.dedup();
@@ -2231,7 +2332,12 @@ fn verify_checksums(
         version_tuple(version)?;
     }
     check_checksum_version(current_version, expected_version, "--check-shas verification")?;
-    let slots = extract_slots(source, current_version, current_version.is_some())?;
+    let slots = extract_slots(
+        source,
+        current_version,
+        current_version.is_some(),
+        expected_live_tap_repo(path),
+    )?;
     check_release_tag(current_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, checksum_map(checksums)?)?;
     for (slot, expected) in slots.iter().zip(resolved) {
@@ -2309,7 +2415,12 @@ fn update_with_temp(
         check_checksum_version(target_version, expected_version, "checksum-only updates")?;
     }
 
-    let slots = extract_slots(&source, target_version, target_version.is_some())?;
+    let slots = extract_slots(
+        &source,
+        target_version,
+        target_version.is_some(),
+        expected_live_tap_repo(path),
+    )?;
     check_release_tag(target_version, release_tag, &slots)?;
     let resolved = resolve_checksums(&slots, checksums, map)?;
 
@@ -2552,7 +2663,7 @@ mod tests {
         ] {
             let source = original.replace(".freeze\n", &format!(".freeze\n  {mutation}\n"));
             assert!(verify_formula(&source).unwrap_err().contains("single BASE assignment"));
-            assert!(extract_slots(&source, Some("1.0.0"), true)
+            assert!(extract_slots(&source, Some("1.0.0"), true, None)
                 .unwrap_err()
                 .contains("single BASE assignment"));
         }
@@ -4878,5 +4989,79 @@ mod tests {
             run_in_os(&dir.0, &[formula_name, "--version".into(), bad_text]),
             Err(Failure::Usage(message)) if message.contains("valid UTF-8")
         ));
+    }
+
+    #[test]
+    fn rejects_unmatched_delimiters_and_wrong_release_repository() {
+        let dir = Dir::new("delimiters-and-repo");
+        fs::create_dir_all(dir.0.join("Formula")).unwrap();
+
+        let busbar_src = include_str!("../../../Formula/busbar.rb");
+        let unclosed_paren = busbar_src.replacen("desc \"", "desc(\"", 1);
+        assert!(verify_formula(&unclosed_paren)
+            .unwrap_err()
+            .contains("unclosed Ruby parenthesis"));
+
+        let unclosed_bracket = busbar_src.replacen("def install", "def install\n    args = [\"a\"", 1);
+        assert!(verify_formula(&unclosed_bracket)
+            .unwrap_err()
+            .contains("unclosed Ruby bracket"));
+
+        let wrong_busbar_repo = busbar_src.replacen("GetBusbar/busbar", "evil/busbar", 1);
+        fs::write(dir.0.join("Formula/busbar.rb"), &wrong_busbar_repo).unwrap();
+        let busbar_ver = formula_version(busbar_src).unwrap().unwrap();
+        let mut busbar_sums = String::new();
+        for (sha, asset) in busbar_src
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+            .zip(verify_formula(busbar_src).unwrap())
+        {
+            busbar_sums.push_str(&format!("{sha}  {asset}\n"));
+        }
+        fs::write(dir.0.join("busbar.sums"), &busbar_sums).unwrap();
+        let err = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                "--check-shas",
+                "--checksums=busbar.sums",
+                &format!("--expected-version={busbar_ver}"),
+                &format!("--release-tag=v{busbar_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
+            "unexpected error: {err:?}"
+        );
+
+        let admin_src = include_str!("../../../Formula/busbar-admin.rb");
+        let wrong_admin_repo = admin_src.replacen("GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin", 1);
+        fs::write(dir.0.join("Formula/busbar-admin.rb"), &wrong_admin_repo).unwrap();
+        let admin_ver = formula_version(admin_src).unwrap().unwrap();
+        let mut admin_sums = String::new();
+        for (sha, asset) in admin_src
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+            .zip(verify_formula(admin_src).unwrap())
+        {
+            admin_sums.push_str(&format!("{sha}  {asset}\n"));
+        }
+        fs::write(dir.0.join("admin.sums"), &admin_sums).unwrap();
+        let err = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar-admin.rb",
+                "--check-shas",
+                "--checksums=admin.sums",
+                &format!("--expected-version={admin_ver}"),
+                &format!("--release-tag=v{admin_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
+            "unexpected error: {err:?}"
+        );
     }
 }

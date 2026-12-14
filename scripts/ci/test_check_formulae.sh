@@ -528,14 +528,25 @@ awk '
   /^  on_macos do/ { print "    raise \"debug stop\"" }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'possible exit in formula scope'
-sed 's/^  version "1.5.5"$/  version "1.5.5";/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
-(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
-awk '
-  /^  version "1\.5\.5"$/ { print "  version \\"; print "    \"1.5.5\""; next }
+live_version=$(sed -n 's/^  version "\([^"]*\)"$/\1/p' Formula/busbar.rb)
+[ -n "$live_version" ] || { echo 'FAIL: could not extract live version from Formula/busbar.rb' >&2; exit 1; }
+awk -v ver="$live_version" '
+  $0 == "  version \"" ver "\"" { print "  version \"" ver "\";"; changed = 1; next }
   { print }
+  END { if (!changed) exit 1 }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+awk -v ver="$live_version" '
+  $0 == "  version \"" ver "\"" { print "  version \\"; print "    \"" ver "\""; changed = 1; next }
+  { print }
+  END { if (!changed) exit 1 }
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected a standalone single-line version declaration'
-sed 's/^  version "1\.5\.5"$/  version "1.5.5"; desc "extra"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+awk -v ver="$live_version" '
+  $0 == "  version \"" ver "\"" { print "  version \"" ver "\"; desc \"extra\""; changed = 1; next }
+  { print }
+  END { if (!changed) exit 1 }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected a standalone single-line version declaration'
 { cat Formula/busbar.rb; printf '\nclass Busbar\n  def install\n  end\nend\n'; } > "$tmp/Formula/busbar.rb"
 reject 'expected exactly one formula class'

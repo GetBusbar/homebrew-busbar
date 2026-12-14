@@ -71,7 +71,12 @@ completes. POSIX `renameat` cannot atomically compare and replace the file, so a
 uncooperating writer can still change it between the final check and the rename.
 
 If a `set-shas` process is terminated abruptly (for example by `SIGKILL` or an
-interrupt while staging an update), the existing formula remains intact and a
-temporary `.set-shas-*.tmp` file may remain in the formula directory. Once no
-`set-shas` process is running against the checkout, remove any leftover
-`.set-shas-*.tmp` files before committing or retrying.
+interrupt during an update):
+- Before the final `renameat`, the existing formula remains intact and a
+  temporary `.set-shas-*.tmp` file may remain in the formula directory.
+- After `renameat` succeeds (before parent-directory sync completes), the
+  updated formula is already visible on disk with unconfirmed durability.
+
+Once no `set-shas` process is running against the checkout, remove any leftover
+`.set-shas-*.tmp` files and verify the formula's version and checksums before
+committing or retrying.
