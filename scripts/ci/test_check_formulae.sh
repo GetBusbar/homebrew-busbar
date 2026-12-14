@@ -56,11 +56,14 @@ cat > "$tmp/bin/set-shas" <<'EOF'
 #!/bin/sh
 set -eu
 [ "${FAIL_SET_SHAS:-0}" -eq 0 ] || exit 42
-[ "$#" -eq 8 ] && [ "$2" = --check-shas ] &&
-  [ "$3" = --checksums ] && [ "$5" = --expected-version ] && [ "$7" = --release-tag ] || exit 1
+[ "$#" -eq 5 ] && [ "$2" = --check-shas ] || exit 1
 case "$1" in
-  Formula/busbar.rb) [ "$4" = 'busbar sums' ] && [ "$6" = 1.2.3 ] && [ "$8" = v1.2.3 ] ;;
-  Formula/busbar-admin.rb) [ "$4" = 'admin sums' ] && [ "$6" = 4.5.6 ] && [ "$8" = v4.5.6 ] ;;
+  Formula/busbar.rb)
+    { [ "$3" = '--checksums=busbar sums' ] || [ "$3" = '--checksums=--busbar.sums' ]; } &&
+      [ "$4" = '--expected-version=1.2.3' ] && [ "$5" = '--release-tag=v1.2.3' ] ;;
+  Formula/busbar-admin.rb)
+    { [ "$3" = '--checksums=admin sums' ] || [ "$3" = '--checksums=--admin.sums' ]; } &&
+      [ "$4" = '--expected-version=4.5.6' ] && [ "$5" = '--release-tag=v4.5.6' ] ;;
   *) exit 1 ;;
 esac || exit 1
 printf '%s\n' "$1" >> checksum-calls
@@ -74,11 +77,43 @@ chmod +x "$tmp/bin/set-shas"
     sh "$repo/scripts/ci/check_formulae.sh"
 ) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
+: > "$tmp/checksum-calls"
+(
+  cd "$tmp"
+  PATH="$tmp/bin:$PATH" BUSBAR_SHA256SUMS='--busbar.sums' BUSBAR_EXPECTED_VERSION=1.2.3 \
+    BUSBAR_RELEASE_TAG=v1.2.3 BUSBAR_ADMIN_SHA256SUMS='--admin.sums' \
+    BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
+    sh "$repo/scripts/ci/check_formulae.sh"
+) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
 (
   export PATH="$tmp/bin:$PATH" FAIL_SET_SHAS=1
   export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
   reject 'Formula/busbar.rb: release checksum verification'
 )
+
+awk '
+  /^    depends_on arch: :x86_64/ {
+    print "    depends_on("
+    print "      arch: :x86_64"
+    print "    )"
+    next
+  }
+  { print }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'multiline depends_on declarations are unsupported in prebuilt formulae'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
+awk '
+  /^    depends_on arch: :x86_64/ {
+    print "    depends_on(arch: :x86_64"
+    print "    )"
+    next
+  }
+  { print }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'multiline depends_on declarations are unsupported in prebuilt formulae'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
 sed 's/brew upgrade busbar$/brew upgrade busbar typo/' README.md > "$tmp/README.md"
 reject 'README brew upgrade targets'

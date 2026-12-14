@@ -16,6 +16,32 @@ def command(node, name)
   node.dig(2, 1)
 end
 
+def token_positions(node, positions = [])
+  return positions unless node.is_a?(Array)
+
+  if node[0].is_a?(Symbol) && node[0].to_s.start_with?("@") && node[2].is_a?(Array)
+    positions << node[2]
+  else
+    node.each { |child| token_positions(child, positions) }
+  end
+  positions
+end
+
+def verify_single_line_dependency(node, source_lines)
+  positions = token_positions(node)
+  lines = positions.map(&:first).uniq
+  if lines.size != 1
+    raise "multiline depends_on declarations are unsupported in prebuilt formulae"
+  end
+
+  line, col = positions.first
+  line_text = source_lines[line - 1].to_s
+  fragment = line_text.byteslice(col, line_text.bytesize - col)
+  if fragment.nil? || Ripper.sexp(fragment).nil?
+    raise "multiline depends_on declarations are unsupported in prebuilt formulae"
+  end
+end
+
 def dependency_args(node)
   arguments = case node[0]
               when :method_add_arg then node.dig(2, 1)
@@ -605,8 +631,10 @@ begin
   targets = [[:macos, :arm64], [:macos, :x86_64], [:linux, :x86_64], [:linux, :arm64]]
   supported = release_repo && binary == "busbar-admin" ? targets.first(3) : targets
   dependencies = {}
+  source_lines = source.lines
   declarations(tree, "depends_on").each do |node|
     requirements = dependency(node)
+    verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
   version, version_index = verify_version(statements, release_repo, source)
