@@ -1193,6 +1193,7 @@ fn extract_slots(
     let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
     let mut formula_scope = None;
+    let mut version_seen = false;
     let mut release_base = None;
     let mut base_url = None;
 
@@ -1202,6 +1203,7 @@ fn extract_slots(
         code,
         brace_depth,
         events,
+        version_call,
         inline_declaration,
         sha_call,
         ..
@@ -1209,10 +1211,14 @@ fn extract_slots(
     {
         let modeled = scopes[scope].2 && brace_depth == 0;
         if version_bump && modeled && formula_scope == Some(scope) {
+            version_seen |= version_call && version_value(code).is_some();
             if let Some(value) = code
                 .strip_prefix("BASE")
                 .and_then(|tail| tail.trim_start().strip_prefix('='))
             {
+                if !version_seen {
+                    return Err("BASE must follow the class-level version declaration".to_string());
+                }
                 release_base =
                     Some(release_base.is_none() && versioned_release_base(value.trim_start()));
                 if let Some(url) = base_url {
@@ -1308,6 +1314,7 @@ fn extract_slots(
                 BlockEvent::Close => {
                     if formula_scope == Some(scope) {
                         formula_scope = None;
+                        version_seen = false;
                         release_base = None;
                         base_url = None;
                     }
@@ -2114,6 +2121,29 @@ mod tests {
 
         assert!(
             matches!(error, Failure::Error(message) if message.contains("requires BASE to use #{version}"))
+        );
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn rejects_version_bump_when_base_precedes_version() {
+        let dir = Dir::new("base-before-version");
+        let declaration = "  version \"1.5.5\"\n";
+        let original = formula("1.5.5", &two('a', 'b'))
+            .replace(declaration, "")
+            .replace(".freeze\n", &format!(".freeze\n{declaration}"));
+        let path = dir.write(&original);
+        let file = path.to_str().unwrap();
+        let mac = pair(MAC_ARM, 'c');
+        let linux = pair(LINUX_INTEL, 'd');
+        let error = run_in(
+            &dir.0,
+            &args(&[file, &mac, &linux, "--version", "1.5.6"]),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, Failure::Error(message) if message.contains("BASE must follow the class-level version declaration"))
         );
         assert_eq!(fs::read(path).unwrap(), original.as_bytes());
     }

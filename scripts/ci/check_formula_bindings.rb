@@ -230,7 +230,7 @@ def verify_base(statements, version_index, release_repo)
   end
 end
 
-def verify_source_archive(statements, tree)
+def verify_source_archive(statements, tree, version)
   urls = declarations(tree, "url")
   index = statements.index { |node| node.equal?(urls.first) }
   url = index && string_parts(command(statements[index], "url"))
@@ -242,8 +242,13 @@ def verify_source_archive(statements, tree)
          sha.size == 1 && sha[0][0] == :@tstring_content && sha[0][1].match?(/\A[0-9a-f]{64}\z/)
     raise "expected one class-level stable url followed by a literal sha256"
   end
-  unless url[0][1].match?(%r{\Ahttps://github\.com/GetBusbar/busbar/archive/refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.tar\.gz\z})
+  archive = url[0][1].match(%r{\Ahttps://github\.com/GetBusbar/busbar/archive/refs/tags/v(?<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.tar\.gz\z})
+  unless archive
     raise "expected the approved GetBusbar/busbar stable source archive URL"
+  end
+  archive_version = archive[:version]
+  if version && version != archive_version
+    raise "explicit version #{version} does not match source archive version #{archive_version}"
   end
 end
 
@@ -300,6 +305,29 @@ def calls_version_head?(node)
   node.any? { |child| calls_version_head?(child) }
 end
 
+def without_token_positions(node)
+  return node unless node.is_a?(Array)
+  return node.first(2) if node.first.is_a?(Symbol) && node.first.to_s.start_with?("@")
+
+  node.map { |child| without_token_positions(child) }
+end
+
+def source_test_matcher?(matcher, previous)
+  if matcher[0] == :var_ref && matcher.dig(1, 0) == :@ident &&
+     previous&.first == :assign && previous.dig(1, 0) == :var_field &&
+     previous.dig(1, 1, 0) == :@ident && previous.dig(1, 1, 1) == matcher.dig(1, 1)
+    matcher = previous[2]
+  end
+
+  actual = without_token_positions(matcher)
+  [
+    %q{/\Abusbar #{Regexp.escape(version.to_s)}\b/},
+    %q{/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/},
+    %q{version.head? ? /\Abusbar / : /\Abusbar #{Regexp.escape(version.to_s)}\b/},
+    %q{version.head? ? /\Abusbar / : /\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/}
+  ].any? { |pattern| actual == without_token_positions(Ripper.sexp(pattern).dig(1, 0)) }
+end
+
 def verify_source_test(statements)
   tests = statements.select do |node|
     node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
@@ -310,9 +338,12 @@ def verify_source_test(statements)
   raise "source formula test block must call version.head?" if head_tests.empty?
 
   valid = head_tests.any? do |test|
-    test.dig(2, 2, 1).any? do |node|
+    body = test.dig(2, 2, 1)
+    body.each_with_index.any? do |node, index|
       args = command(node, "assert_match")
       next false unless args.is_a?(Array) && args.size == 2
+      previous = body[index - 1] if index.positive?
+      next false unless source_test_matcher?(args[0], previous)
 
       output = args[1]
       next false unless output[0] == :method_add_arg && output.dig(1, 0) == :fcall &&
@@ -325,7 +356,7 @@ def verify_source_test(statements)
         suffix&.first == :@tstring_content && suffix[1] == "/busbar --version"
     end
   end
-  raise 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")' unless valid
+  raise 'source formula test block must assert_match against shell_output("#{bin}/busbar --version") with an anchored version regex' unless valid
 end
 
 path, release_repo = ARGV
@@ -373,7 +404,7 @@ begin
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
     raise "incorrect platform archive set" unless assets.sort == expected.sort
   else
-    verify_source_archive(statements, tree)
+    verify_source_archive(statements, tree, version)
     verify_source_install(statements)
     verify_source_test(statements)
   end
