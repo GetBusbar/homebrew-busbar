@@ -964,7 +964,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             (!method.is_empty() && !method.contains(char::is_whitespace))
                 .then_some(line.len() - tail.len() - 1)
         });
-        let bare_parameter_start = def_header.and_then(|header| {
+        let bare_parameter_start = def_header
+            .filter(|_| parameter_list_start.is_none())
+            .and_then(|header| {
             let (_, tail) = header.trim_start().split_once(char::is_whitespace)?;
             let tail = tail.trim_start();
             formal_parameter(tail)?;
