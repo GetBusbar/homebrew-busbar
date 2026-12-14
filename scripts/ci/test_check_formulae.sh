@@ -27,7 +27,7 @@ sh scripts/ci/check_formulae.sh >/dev/null
 (export BUSBAR_SHA256SUMS=busbar.sums; reject 'BUSBAR_EXPECTED_VERSION is required')
 (export BUSBAR_ADMIN_SHA256SUMS=admin.sums; reject 'BUSBAR_ADMIN_EXPECTED_VERSION is required')
 
-mkdir "$tmp/bin"
+mkdir -p "$tmp/bin"
 cat > "$tmp/bin/set-shas" <<'EOF'
 #!/bin/sh
 set -eu
@@ -404,7 +404,7 @@ for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.
 done
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
-mkdir "$tmp/bin"
+mkdir -p "$tmp/bin"
 real_grep=$(command -v grep)
 export real_grep
 cat > "$tmp/bin/grep" <<'EOF'
