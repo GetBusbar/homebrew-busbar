@@ -111,6 +111,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         let inputs = fs::read_to_string(dir.join("inputs.txt")).unwrap();
         let mut lines = inputs.lines().map(|l| l.trim().to_string());
         let version = lines.next().unwrap();
+        let release_tag = format!("v{version}");
         let entries: Vec<(String, String)> = lines
             .filter(|l| !l.is_empty())
             .map(|l| {
@@ -141,6 +142,8 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
             sums.to_string_lossy().into_owned(),
             "--version".to_string(),
             version.clone(),
+            "--release-tag".to_string(),
+            release_tag.clone(),
         ];
         run_in(work, &args)
             .unwrap_or_else(|e| panic!("{}: set-shas --checksums failed: {:?}", name, e));
@@ -159,8 +162,12 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         for (sha, asset) in entries.iter().rev() {
             pair_args.push(format!("{}={}", asset, sha));
         }
-        pair_args.push("--version".to_string());
-        pair_args.push(version.clone());
+        pair_args.extend([
+            "--version".to_string(),
+            version.clone(),
+            "--release-tag".to_string(),
+            release_tag,
+        ]);
         run_in(work, &pair_args)
             .unwrap_or_else(|e| panic!("{}: set-shas ASSET=SHA256 failed: {:?}", name, e));
         let produced = fs::read(&formula).unwrap();
@@ -202,6 +209,71 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         fs::write(work.join("before.rb"), &before).unwrap();
         assert_eq!(check(&work.join("before.rb")), "newer\n", "{}", name);
     }
+}
+
+#[test]
+fn gateway_bump_and_verification_require_the_manifest_release_tag() {
+    let scratch = Scratch::new("gateway-release-tag");
+    let work = &scratch.0;
+    let path = "Formula/busbar.rb";
+    fs::create_dir(work.join("Formula")).unwrap();
+    let before = include_bytes!("golden/6c97aa5/after.rb");
+    fs::write(work.join(path), before).unwrap();
+
+    let (_, old_manifest) = include_str!("golden/02a1c90/inputs.txt")
+        .split_once('\n')
+        .unwrap();
+    fs::write(work.join("old.sums"), old_manifest).unwrap();
+    let new_manifest: String = old_manifest
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let (_, asset) = line.split_once("  ").unwrap();
+            format!("{index:064x}  {asset}\n")
+        })
+        .collect();
+    fs::write(work.join("new.sums"), new_manifest).unwrap();
+
+    let run = |flags: &[&str]| {
+        let arguments: Vec<_> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+        run_in(work, &arguments)
+    };
+    assert!(matches!(
+        run(&[path, "--version", "1.5.6", "--checksums", "old.sums"]),
+        Err(Failure::Error(message)) if message.contains("--release-tag v1.5.6 is required")
+    ));
+    let mismatch = Err(Failure::Error(
+        "expected release tag v1.5.6, found v1.5.4".to_string(),
+    ));
+    assert_eq!(
+        run(&[
+            path, "--version", "1.5.6", "--checksums", "old.sums",
+            "--release-tag", "v1.5.4",
+        ]),
+        mismatch
+    );
+    assert_eq!(fs::read(work.join(path)).unwrap().as_slice(), before);
+
+    run(&[
+        path, "--version", "1.5.6", "--checksums", "new.sums",
+        "--release-tag", "v1.5.6",
+    ])
+    .unwrap();
+    let after = fs::read_to_string(work.join(path)).unwrap();
+    assert_eq!(formula_version(&after).unwrap(), Some("1.5.6"));
+    for mode in [None, Some("--check-shas")] {
+        let mut flags = vec![path, "--expected-version", "1.5.6", "--checksums", "new.sums"];
+        flags.extend(mode);
+        assert!(matches!(
+            run(&flags),
+            Err(Failure::Error(message)) if message.contains("--release-tag v1.5.6 is required")
+        ));
+        flags.extend(["--release-tag", "v1.5.4"]);
+        assert_eq!(run(&flags), mismatch);
+        *flags.last_mut().unwrap() = "v1.5.6";
+        run(&flags).unwrap();
+    }
+    assert_eq!(fs::read_to_string(work.join(path)).unwrap(), after);
 }
 
 #[test]
@@ -247,7 +319,8 @@ fn formula_check_script_propagates_release_checksum_failures() {
         fs::write(work.join(&manifest_file), manifest).unwrap();
         check
             .env(format!("{prefix}_SHA256SUMS"), manifest_file)
-            .env(format!("{prefix}_EXPECTED_VERSION"), version);
+            .env(format!("{prefix}_EXPECTED_VERSION"), version)
+            .env(format!("{prefix}_RELEASE_TAG"), format!("v{version}"));
     }
 
     let output = check.output().unwrap();

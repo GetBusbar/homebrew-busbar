@@ -74,6 +74,42 @@ reject 'extends unknown job or template .missing' <<'YAML'
   extends: .missing
 job: {extends: .template, timeout: 3h}
 YAML
+reject 'multiline extends scalars are not allowed' <<'YAML'
+.template: {timeout: 3h}
+.template alternative: {script: echo alternative}
+job:
+  extends: .template
+    alternative
+YAML
+reject 'multiline extends scalars are not allowed' <<'YAML'
+.template: {timeout: 3h}
+.template alternative: {script: echo alternative}
+job:
+  extends:
+    .template
+    alternative
+YAML
+reject 'multiline extends scalars are not allowed' <<'YAML'
+.template: {timeout: 3h}
+.template alternative: {script: echo alternative}
+job:
+  extends:
+    - .template
+      alternative
+YAML
+reject 'multiline extends scalars are not allowed' <<'YAML'
+.template: {timeout: 3h}
+.template alternative: {script: echo alternative}
+job: {extends: .template
+       alternative}
+YAML
+reject 'multiline extends scalars are not allowed' <<'YAML'
+.template: {timeout: 3h}
+.template alternative: {script: echo alternative}
+job:
+  extends: [.template
+            alternative]
+YAML
 reject 'has an extends cycle' <<'YAML'
 .a: {extends: .b}
 .b: {extends: [.a], timeout: 3h}

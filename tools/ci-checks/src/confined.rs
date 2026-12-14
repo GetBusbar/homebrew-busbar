@@ -180,10 +180,18 @@ impl Confined {
     }
 
     pub fn replace(&self, contents: &str) -> Result<()> {
-        let lock = self.lock()?;
-        let input = self.open_for_update(&lock)?;
-        let original = self.read_bytes(&input, MAX_FORMULA_BYTES)?;
-        self.replace_locked(&input, &original, contents.as_bytes(), None)
+        // Use the retained parent even if its original path has been replaced.
+        let root = Root {
+            directory: self.parent.try_clone().map_err(|e| self.error(e))?,
+            path: self.path.parent().expect("file has a parent").to_owned(),
+        };
+        let target = root.confine_for_update(Path::new(std::ffi::OsStr::from_bytes(
+            self.name.to_bytes(),
+        )))?;
+        let lock = target.lock()?;
+        let input = target.open_for_update(&lock)?;
+        let original = target.read_bytes(&input, MAX_FORMULA_BYTES)?;
+        target.replace_locked(&input, &original, contents.as_bytes(), None)
     }
 
     pub(crate) fn replace_locked(
@@ -282,26 +290,20 @@ impl Root {
         let directory = if path == Path::new(".") {
             File::options()
                 .read(true)
-                .custom_flags(O_DIRECTORY | O_CLOEXEC)
+                .custom_flags(ANCESTOR_OPEN | O_CLOEXEC)
                 .open(".")
                 .map_err(io)?
         } else {
             let canonical = fs::canonicalize(path).map_err(io)?;
             let mut dir = File::options()
                 .read(true)
-                .custom_flags(O_DIRECTORY | O_CLOEXEC)
+                .custom_flags(ANCESTOR_OPEN | O_CLOEXEC)
                 .open("/")
                 .map_err(io)?;
-            let mut components = canonical.components().peekable();
-            while let Some(component) = components.next() {
+            for component in canonical.components() {
                 if let Component::Normal(name) = component {
                     let name = component_name(name).map_err(io)?;
-                    let flags = if components.peek().is_some() {
-                        ANCESTOR_OPEN
-                    } else {
-                        O_RDONLY | O_DIRECTORY
-                    };
-                    dir = open_at(&dir, &name, flags).map_err(io)?;
+                    dir = open_at(&dir, &name, ANCESTOR_OPEN).map_err(io)?;
                 }
             }
             dir
@@ -338,6 +340,15 @@ impl Root {
     }
 
     pub(crate) fn confine(&self, path: &Path) -> Result<Confined> {
+        self.confine_with_parent_flags(path, ANCESTOR_OPEN)
+    }
+
+    pub(crate) fn confine_for_update(&self, path: &Path) -> Result<Confined> {
+        // The replacement must sync its parent after renaming.
+        self.confine_with_parent_flags(path, O_RDONLY | O_DIRECTORY)
+    }
+
+    fn confine_with_parent_flags(&self, path: &Path, parent_flags: c_int) -> Result<Confined> {
         let io = |e| format!("{}: {}", path.display(), e);
         let raw_path = path.as_os_str().as_bytes();
         if raw_path.ends_with(b"/") || raw_path.ends_with(b"/.") {
@@ -352,17 +363,26 @@ impl Root {
             .ok_or_else(|| format!("{}: expected a regular file path", path.display()))?;
         let name = component_name(name).map_err(io)?;
         let mut parent = self.directory.try_clone().map_err(io)?;
-        let mut components = relative.parent().expect("file has a parent").components().peekable();
-        while let Some(component) = components.next() {
-            if let Component::Normal(name) = component {
-                let name = component_name(name).map_err(io)?;
-                let flags = if components.peek().is_some() {
-                    ANCESTOR_OPEN
-                } else {
-                    O_RDONLY | O_DIRECTORY
-                };
-                parent = open_at(&parent, &name, flags).map_err(io)?;
-            }
+        let mut components = relative
+            .parent()
+            .expect("file has a parent")
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .peekable();
+        if components.peek().is_none() && parent_flags != ANCESTOR_OPEN {
+            parent = open_at(&self.directory, c".", parent_flags).map_err(io)?;
+        }
+        while let Some(name) = components.next() {
+            let name = component_name(name).map_err(io)?;
+            let flags = if components.peek().is_some() {
+                ANCESTOR_OPEN
+            } else {
+                parent_flags
+            };
+            parent = open_at(&parent, &name, flags).map_err(io)?;
         }
         let confined = Confined {
             path: self.path.join(path),

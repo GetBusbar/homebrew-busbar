@@ -44,10 +44,27 @@ Version and checksum updates must refer to the approved release artifacts.
 
 `set-shas` serializes cooperating release writers with a per-directory lock and
 checks the formula's identity and contents before renaming the staged update.
-For checksum-only updates of a versioned formula, pass `--expected-version VERSION`
-with the version the checksums came from. The tool checks that version against
-the formula under the directory lock. Use `--version VERSION` to advance the formula
-to a new release and update its checksums together.
+For checksum-only updates and `--check-shas` verification of a versioned formula,
+pass `--expected-version VERSION`. For updates, the tool compares it with the
+formula's version under the directory lock. Use `--version VERSION` to advance
+the formula to a new release and update its checksums together.
+
+Pass the tag of the release that supplied the verified checksums as
+`--release-tag vVERSION`. The tag must exactly match the target formula version
+with a leading `v`. Updates and checksum verification require this flag if any
+archive filename lacks the target version as a delimited token, as in the
+gateway's `busbar-aarch64-apple-darwin.tar.gz`. Admin archives embed the version
+in their filenames, so the flag is optional with `set-shas` and checked when supplied.
+
+For release verification via `scripts/ci/check_formulae.sh`, supply all three
+nonempty variables for each release being verified. Manifest paths must be
+inside the checkout and `set-shas` must be on `PATH`.
+
+| Formula | Manifest path | Expected formula version | Verified release tag |
+| --- | --- | --- | --- |
+| `busbar` | `BUSBAR_SHA256SUMS` | `BUSBAR_EXPECTED_VERSION` | `BUSBAR_RELEASE_TAG` |
+| `busbar-admin` | `BUSBAR_ADMIN_SHA256SUMS` | `BUSBAR_ADMIN_EXPECTED_VERSION` | `BUSBAR_ADMIN_RELEASE_TAG` |
+
 Manual editor saves require exclusive access to the checkout. Wait for all
 `set-shas` runs to finish before saving and keep them stopped until the save
 completes. POSIX `renameat` cannot atomically compare and replace the file, so an

@@ -165,7 +165,7 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
             if (in_flow && list_flow) fail("incomplete flow extends")
         } else if (value == "" && !in_flow) {
             extends_indent = indent
-        } else extends_item(value)
+        } else extends_item(value, in_flow ? -1 : indent)
         return
     } else if (parent == "job" && key == "inherit") {
         role = "inherit"
@@ -232,23 +232,28 @@ function inherit_item(s) {
     s = properties(trim(s))
     if (!tagged && scalar(s) == "timeout") job_disables_default[job] = 0
 }
-function extends_item(s,    name) {
+function extends_item(s, indent,    first,name) {
     s = properties(trim(s))
+    first = substr(s,1,1)
     name = scalar(s)
     if (tagged || s ~ /^[*>{|\[]/ || name == "" || starts_quoted_scalar(s))
         fail("extends must name literal jobs or templates")
-    else parent_name[job, ++parent_count[job]] = name
+    else if (s ~ /\n/) fail("multiline extends scalars are not allowed")
+    else {
+        parent_name[job, ++parent_count[job]] = name
+        if (indent >= 0 && first != sq && first != dq) extends_scalar_indent = indent
+    }
 }
 function flow_list(s, role,    n,c,item) {
     list_flow = 1
     list_role = role
     while ((n = delimiter(s, ",]"))) {
         c = substr(s,n,1)
-        item = trim(list_buffer " " substr(s,1,n-1))
+        item = trim(list_buffer substr(s,1,n-1))
         list_buffer = ""
         if (role == "inherit.default") inherit_item(item)
         else if (item != "" || c == ",") {
-            if (role == "extends") extends_item(item)
+            if (role == "extends") extends_item(item, -1)
             else tag_item(item)
         }
         s = substr(s,n+1)
@@ -257,8 +262,9 @@ function flow_list(s, role,    n,c,item) {
             return s
         }
     }
-    list_buffer = trim(list_buffer " " s)
+    list_buffer = trim(list_buffer s)
     if (reject_multiline_quote(properties(list_buffer))) list_flow = 0
+    if (list_buffer != "") list_buffer = list_buffer (role == "extends" ? "\n" : " ")
     return ""
 }
 function job_error(name, message) {
@@ -363,7 +369,7 @@ BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
     tag_indent = timeout_indent = block_indent = variables_indent = -1
-    inherit_list_indent = extends_indent = -1
+    inherit_list_indent = extends_indent = extends_scalar_indent = -1
     block_depth = 0
     block_role[0] = "root"
 }
@@ -380,6 +386,10 @@ BEGIN {
     indent = RLENGTH
     s = trim(uncomment($0))
     if (s == "") next
+    if (extends_scalar_indent >= 0) {
+        if (indent > extends_scalar_indent) fail("multiline extends scalars are not allowed")
+        extends_scalar_indent = -1
+    }
     if (block_indent >= 0) {
         if (indent > block_indent) next
         block_indent = -1
@@ -391,7 +401,7 @@ BEGIN {
     if (explicit_mapping(s)) next
     if (extends_indent >= 0) {
         if (indent >= extends_indent && s ~ /^-[[:space:]]/) {
-            extends_item(substr(s,2))
+            extends_item(substr(s,2), indent)
             next
         }
         if (indent > extends_indent && s ~ /^\[/) {
@@ -400,8 +410,8 @@ BEGIN {
             next
         }
         if (indent > extends_indent && !parent_count[job]) {
+            extends_item(s, extends_indent)
             extends_indent = -1
-            extends_item(s)
             next
         }
         if (!parent_count[job]) fail("missing extends value")

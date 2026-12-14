@@ -361,11 +361,15 @@ def may_exit?(node)
 end
 
 def reachable_statement?(body, requirement)
+  found = false
   body.each_with_index do |node, index|
-    raise "possible exit before #{requirement}" if may_exit?(node)
-    return true if yield(node, index)
+    if may_exit?(node)
+      position = found ? "after" : "before"
+      raise "possible exit #{position} #{requirement}"
+    end
+    found ||= yield(node, index)
   end
-  false
+  found
 end
 
 def install_body(statements)
