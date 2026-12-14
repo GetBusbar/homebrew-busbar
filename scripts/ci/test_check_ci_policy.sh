@@ -34,9 +34,9 @@ job:
 YAML
 reject 'job job requires an explicit or inherited timeout' <<'YAML'
 .template:
-  timeout: 3h
+  inherit: {default: false}
 default:
-  retry: 2
+  timeout: 3h
 job:
   extends: .template
   variables:
@@ -45,6 +45,23 @@ YAML
 reject 'job job requires an explicit or inherited timeout' <<'YAML'
 job:
   script: echo ok
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default:
+  timeout: 3h
+job:
+  script: echo ok
+YAML
+reject 'extends unknown job or template .missing' <<'YAML'
+.template:
+  extends: .missing
+job: {extends: .template, timeout: 3h}
+YAML
+reject 'has an extends cycle' <<'YAML'
+.a: {extends: .b}
+.b: {extends: [.a], timeout: 3h}
+job:
+  extends: .a
 YAML
 reject 'job job requires an explicit or inherited timeout' <<'YAML'
 default: {timeout: 3h}
@@ -198,15 +215,26 @@ native-job:
       ? scalar text
       : scalar text
 flow-job: {timeout: 3h, variables: {timeout: "30s", tags: "native"}}
+.template: {timeout: 3h}
+.opt-out: {inherit: {default: false}}
+.chain:
+  extends:
+    - .template
+    - .opt-out
 inherited:
+  extends: .template
   script: echo ok
-inherit-all: {inherit: {default: true}}
-flow-whitelist: {inherit: {default: [retry, "timeout"]}}
+inherit-all: {extends: [.opt-out, .template], inherit: {default: true}}
+flow-whitelist: {extends: .chain, inherit: {default: [retry, "timeout"]}}
 block-whitelist:
+  extends:
+    - .chain
   inherit:
     default:
       - timeout
 multiline-whitelist:
+  extends: [.opt-out,
+            .template]
   inherit:
     default: [retry,
               timeout]

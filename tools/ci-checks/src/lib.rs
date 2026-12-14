@@ -141,7 +141,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
                 spans.push((start + from, start + to));
             }
         }
-        if code == "end" {
+        if closes_block(code) {
             if formula_body == Some((depth, brace_depth)) {
                 formula_body = None;
             }
@@ -563,6 +563,7 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             .filter(|rest| rest.starts_with([' ', '\t']));
         let mut paren_depth = 0usize;
         let mut separators = Vec::new();
+        let mut expression_openers = Vec::new();
         let mut endless_body_start = None;
         let mut i = 0;
         while i < bytes.len() {
@@ -607,7 +608,12 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => paren_depth += 1,
                     b')' => paren_depth = paren_depth.saturating_sub(1),
-                    b';' if paren_depth == 0 && brace_depth == line_brace_depth => {
+                    b';' if (paren_depth == 0 && brace_depth == line_brace_depth)
+                        || (!expression_openers.is_empty()
+                            && closes_block(
+                                line[i + 1..].split([';', '#']).next().unwrap_or("").trim(),
+                            )) =>
+                    {
                         separators.push(i);
                     }
                     b'=' if paren_depth == 0 && endless_body_start.is_none() => {
@@ -650,6 +656,9 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                             continue;
                         }
                     }
+                    b'i' | b'u' | b'c' | b'b' if expression_opener(&line[..i], &line[i..]) => {
+                        expression_openers.push(i);
+                    }
                     _ => {}
                 }
             }
@@ -658,7 +667,8 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
         if !continued_literal {
             let code = line[..end].trim();
             let body_start = endless_body_start.unwrap_or(0);
-            let block = classify_block_opener(&line[..end], body_start, &separators);
+            let block =
+                classify_block_opener(&line[..end], body_start, &separators, &expression_openers);
             result.push(CodeLine {
                 index,
                 start,
@@ -698,7 +708,37 @@ fn ends_with_do(code: &str) -> bool {
     code.ends_with(" do") || (code.contains(" do |") && code.ends_with('|'))
 }
 
-fn classify_block_opener(line: &str, mut start: usize, separators: &[usize]) -> Option<BlockFrame> {
+fn expression_opener(before: &str, rest: &str) -> bool {
+    let before = before.trim_end();
+    let expects_expression = before.ends_with(['(', ',', '['])
+        || before.ends_with("=>")
+        || before.strip_suffix('=').is_some_and(|lhs| !lhs.ends_with(['=', '!', '<', '>']));
+    let starts_with_keyword = |keyword: &str| {
+        rest.strip_prefix(keyword).is_some_and(|tail| {
+            tail.is_empty() || tail.starts_with([' ', '\t', '(', ';', '#'])
+        })
+    };
+    (expects_expression
+        && ["if", "unless", "case", "begin"]
+            .into_iter()
+            .any(starts_with_keyword))
+        || (before.split_ascii_whitespace().last() == Some("return")
+            && ["case", "begin"].into_iter().any(starts_with_keyword))
+}
+
+fn closes_block(code: &str) -> bool {
+    code.strip_prefix("end").is_some_and(|tail| {
+        tail.trim_start_matches([' ', '\t', ')', ']', '}', ','])
+            .is_empty()
+    })
+}
+
+fn classify_block_opener(
+    line: &str,
+    mut start: usize,
+    separators: &[usize],
+    expression_openers: &[usize],
+) -> Option<BlockFrame> {
     let code = line[start..].trim();
     if code == "on_macos do" {
         return Some(BlockFrame {
@@ -726,12 +766,19 @@ fn classify_block_opener(line: &str, mut start: usize, separators: &[usize]) -> 
     }
     let mut open = 0usize;
     for end in separators.iter().copied().chain(std::iter::once(line.len())) {
-        let statement = line[start..end].trim();
+        let untrimmed = &line[start..end];
+        let statement = untrimmed.trim();
         if starts_block_keyword(statement) || ends_with_do(statement) {
             open += 1;
         }
+        // The body of an endless method may start at a recorded expression opener.
+        let statement_start = end - untrimmed.trim_start().len();
+        open += expression_openers
+            .iter()
+            .filter(|&&i| (statement_start + 1..end).contains(&i))
+            .count();
         // A bare method declaration such as `def end` uses `end` as its name.
-        if statement == "end"
+        if closes_block(statement)
             || (!statement.starts_with("def ")
                 && (statement.ends_with(" end") || statement.ends_with("\tend")))
         {
@@ -864,7 +911,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             continue;
         }
 
-        if code == "end" {
+        if closes_block(code) {
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
@@ -1160,7 +1207,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1486,7 +1533,9 @@ mod tests {
         let dir = Dir::new("noop");
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
+        let inode = fs::metadata(&path).unwrap().ino();
         update(&dir.0, &path, &exact_two('a', 'b'), None).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
     }
@@ -1964,6 +2013,31 @@ mod tests {
             "for x in []; true; end",
             "def helper(x = 1)\n    version \"9.9.9\"\n  end",
             "def helper; if true; true; end\n    version \"9.9.9\"\n  end",
+        ] {
+            let with_statement = source.replace(
+                "  version \"1.5.5\"",
+                &format!("  {statement}\n  version \"1.5.5\""),
+            );
+            assert!(is_newer(&with_statement, "1.5.6").unwrap(), "{statement}");
+            assert_eq!(verify_formula(&with_statement).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        }
+    }
+
+    #[test]
+    fn ruby_conditional_expressions_before_the_version_preserve_formula_depth() {
+        let source = formula("1.5.5", &two('a', 'b'));
+        for statement in [
+            "label = if cond\n    \"a\"\n  end",
+            "label = if cond\n    version \"9.9.9\"\n  end",
+            "label = \"a\" if cond",
+            "label ||= unless cond\n    \"a\"\n  end",
+            "label = case value\n  when 1 then \"a\"\n  end",
+            "label = begin\n    \"a\"\n  end",
+            "label = if cond; \"a\"; end",
+            "label = pick(if cond; \"a\"; end)",
+            "label = [if cond\n    \"a\"\n  end]",
+            "def helper\n    return if cond\n  end",
+            "def helper\n    return (if cond\n      \"a\"\n    end)\n  end",
         ] {
             let with_statement = source.replace(
                 "  version \"1.5.5\"",
