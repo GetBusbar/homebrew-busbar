@@ -20,11 +20,13 @@ pub type Result<T> = std::result::Result<T, String>;
 const MAX_VERSION_BYTES: usize = 128;
 const MAX_ASSET_NAME_BYTES: usize = 256;
 
-pub const USAGE: &str = "usage: set-shas FORMULA --checksums FILE [--version VERSION]\n       \
-set-shas FORMULA ASSET=SHA256 [ASSET=SHA256 ...] [--version VERSION]\n       \
+pub const USAGE: &str = "usage: set-shas FORMULA --checksums FILE [--version VERSION | --expected-version VERSION]\n       \
+set-shas FORMULA ASSET=SHA256 [ASSET=SHA256 ...] [--version VERSION | --expected-version VERSION]\n       \
 set-shas FORMULA --check-version VERSION\n\n\
 Each checksum must be bound to the exact archive filename referenced by a url\n\
 declaration in the formula (either via a SHA256SUMS file or ASSET=SHA256 pairs).\n\
+For checksum-only updates, --expected-version requires the current formula\n\
+version to match VERSION before writing.\n\
 Positional bare SHA256 values are rejected to prevent silent architecture swaps.";
 
 /// Why a run failed: bad command line (exit 2) or a failed operation (exit 1).
@@ -130,26 +132,30 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     for CodeLine {
         start,
         line,
-        code,
         brace_depth,
-        block,
+        events,
         ..
-    } in ruby_lines(source)?
+    } in ruby_lines(source)?.0
     {
         if formula_body == Some((depth, brace_depth)) {
             if let Some((from, to)) = version_value(line) {
                 spans.push((start + from, start + to));
             }
         }
-        if closes_block(code) {
-            if formula_body == Some((depth, brace_depth)) {
-                formula_body = None;
-            }
-            depth = depth.saturating_sub(1);
-        } else if block.is_some() {
-            depth += 1;
-            if formula_body.is_none() && is_formula_class(code) {
-                formula_body = Some((depth, brace_depth));
+        for event in events {
+            match event {
+                BlockEvent::Close => {
+                    if formula_body == Some((depth, brace_depth)) {
+                        formula_body = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                BlockEvent::Open(kind) => {
+                    if depth == 0 && brace_depth == 0 && matches!(kind, BlockKind::Formula) {
+                        formula_body = Some((depth + 1, brace_depth));
+                    }
+                    depth += 1;
+                }
             }
         }
     }
@@ -264,13 +270,15 @@ fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
             ));
         }
     }
-    if map.is_empty() {
-        return Err("checksums file contains no entries".to_string());
-    }
     // A filename with non-UTF-8 bytes cannot match a UTF-8 formula URL.
-    Ok(map.into_iter()
+    let usable: BTreeMap<_, _> = map
+        .into_iter()
         .filter_map(|(name, sha)| String::from_utf8(name).ok().map(|name| (name, sha)))
-        .collect())
+        .collect();
+    if usable.is_empty() {
+        return Err("checksums file contains no usable archive entries".to_string());
+    }
+    Ok(usable)
 }
 
 fn decode_checksum_name(name: &[u8]) -> Option<Vec<u8>> {
@@ -410,7 +418,27 @@ struct CodeLine<'a> {
     line: &'a str,
     code: &'a str,
     brace_depth: usize,
-    block: Option<BlockFrame>,
+    events: Vec<BlockEvent>,
+    inline_url: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BlockKind {
+    Formula,
+    Platform(BlockFrame),
+    Other,
+}
+
+enum BlockEvent {
+    Open(BlockKind),
+    Close,
+}
+
+#[derive(Clone, Copy)]
+enum BlockKeyword {
+    Expression,
+    Do,
+    End,
 }
 
 struct Heredoc<'a> {
@@ -523,7 +551,7 @@ fn regex_opener(prefix: &str, tail: &[u8]) -> bool {
 
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
 // Carry literal state across lines so their contents cannot supply declarations.
-fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
+fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut result = Vec::new();
     let mut quote = None;
     let mut percent: Option<PercentLiteral> = None;
@@ -548,6 +576,9 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             continue;
         }
         let continued_literal = quote.is_some() || percent.is_some() || regex_class.is_some();
+        if !continued_literal && line == "__END__" {
+            return Ok((result, true));
+        }
         if !continued_literal && marker == Some("=begin") {
             block_comment = true;
             continue;
@@ -563,8 +594,12 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             .filter(|rest| rest.starts_with([' ', '\t']));
         let mut paren_depth = 0usize;
         let mut separators = Vec::new();
-        let mut expression_openers = Vec::new();
+        let mut block_keywords = Vec::new();
+        let mut has_expression_opener = false;
         let mut endless_body_start = None;
+        let mut resumed_at = None;
+        let mut inline_url = false;
+        let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
             let byte = bytes[i];
@@ -604,12 +639,13 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                     continue;
                 }
             } else {
+                resumed_at.get_or_insert(i);
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => paren_depth += 1,
                     b')' => paren_depth = paren_depth.saturating_sub(1),
                     b';' if (paren_depth == 0 && brace_depth == line_brace_depth)
-                        || (!expression_openers.is_empty()
+                        || (has_expression_opener
                             && closes_block(
                                 line[i + 1..].split([';', '#']).next().unwrap_or("").trim(),
                             )) =>
@@ -656,26 +692,62 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
                             continue;
                         }
                     }
+                    b'u' if i != first_token
+                        && i > 0
+                        && (bytes[i - 1].is_ascii_whitespace()
+                            || b";{(".contains(&bytes[i - 1])
+                            || line[..i].ends_with("self."))
+                        && line[i..].strip_prefix("url").is_some_and(|tail| {
+                            tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
+                        }) =>
+                    {
+                        inline_url = true;
+                    }
                     b'i' | b'u' | b'c' | b'b' if expression_opener(&line[..i], &line[i..]) => {
-                        expression_openers.push(i);
+                        block_keywords.push((i, BlockKeyword::Expression));
+                        has_expression_opener = true;
+                    }
+                    b'e' if (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
+                        || b";)]}".contains(&bytes[i - 1]))
+                        && closes_block(&line[i..]) =>
+                    {
+                        block_keywords.push((i, BlockKeyword::End));
+                    }
+                    b'd' if i > 0
+                        && bytes[i - 1].is_ascii_whitespace()
+                        && line[i..].strip_prefix("do").is_some_and(|tail| {
+                            tail.is_empty() || tail.starts_with([' ', '\t', ';', '|', '#'])
+                        }) =>
+                    {
+                        block_keywords.push((i, BlockKeyword::Do));
                     }
                     _ => {}
                 }
             }
             i += 1;
         }
-        if !continued_literal {
-            let code = line[..end].trim();
-            let body_start = endless_body_start.unwrap_or(0);
-            let block =
-                classify_block_opener(&line[..end], body_start, &separators, &expression_openers);
+        if !continued_literal || resumed_at.is_some_and(|offset| offset < end) {
+            let declaration_line = if continued_literal { "" } else { line };
+            let code = if continued_literal {
+                ""
+            } else {
+                line[..end].trim()
+            };
+            let body_start = endless_body_start.unwrap_or(if continued_literal {
+                resumed_at.unwrap_or(end)
+            } else {
+                0
+            });
+            let events = block_events(&line[..end], body_start, &separators, &block_keywords);
             result.push(CodeLine {
                 index,
                 start,
-                line,
+                line: declaration_line,
                 code,
                 brace_depth: line_brace_depth,
-                block,
+                events,
+                inline_url,
             });
         }
     }
@@ -694,24 +766,34 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     if block_comment {
         return Err("unterminated Ruby block comment".to_string());
     }
-    Ok(result)
+    Ok((result, false))
 }
 
-fn starts_block_keyword(code: &str) -> bool {
-    matches!(
-        code.split_ascii_whitespace().next(),
-        Some("class" | "module" | "def" | "if" | "unless" | "case" | "begin" | "while" | "until" | "for")
-    )
-}
-
-fn ends_with_do(code: &str) -> bool {
-    code.ends_with(" do") || (code.contains(" do |") && code.ends_with('|'))
+// Ruby treats the bytes after its data marker as opaque, even in a UTF-8 formula.
+fn formula_text(bytes: &[u8]) -> Result<(&str, &[u8])> {
+    match std::str::from_utf8(bytes) {
+        Ok(source) => Ok((source, &[])),
+        Err(error) => {
+            let (valid, trailing) = bytes.split_at(error.valid_up_to());
+            let source = std::str::from_utf8(valid).expect("validated UTF-8 prefix");
+            let complete_lines = source.rsplit_once('\n').map_or("", |(lines, _)| lines);
+            if ruby_lines(complete_lines)?.1 {
+                Ok((source, trailing))
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
 }
 
 fn expression_opener(before: &str, rest: &str) -> bool {
+    let separated = before.ends_with([' ', '\t']);
     let before = before.trim_end();
     let expects_expression = before.ends_with(['(', ',', '['])
-        || before.ends_with("=>")
+        || ["=>", "&&", "||"]
+            .into_iter()
+            .any(|suffix| before.ends_with(suffix))
+        || (separated && before.ends_with(['?', ':']))
         || before.strip_suffix('=').is_some_and(|lhs| !lhs.ends_with(['=', '!', '<', '>']));
     let starts_with_keyword = |keyword: &str| {
         rest.strip_prefix(keyword).is_some_and(|tail| {
@@ -722,77 +804,87 @@ fn expression_opener(before: &str, rest: &str) -> bool {
         && ["if", "unless", "case", "begin"]
             .into_iter()
             .any(starts_with_keyword))
-        || (before.split_ascii_whitespace().last() == Some("return")
+        || (before
+            .strip_suffix("return")
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with([' ', '\t']))
             && ["case", "begin"].into_iter().any(starts_with_keyword))
 }
 
 fn closes_block(code: &str) -> bool {
     code.strip_prefix("end").is_some_and(|tail| {
-        tail.trim_start_matches([' ', '\t', ')', ']', '}', ','])
-            .is_empty()
+        tail.is_empty() || tail.starts_with([' ', '\t', ')', ']', '}', ',', '.', '[', ';', '#'])
     })
 }
 
-fn classify_block_opener(
+fn platform_block(statement: &str) -> Option<BlockFrame> {
+    let (os, arch) = match statement {
+        "on_macos do" => (Some(TargetOs::Macos), None),
+        "on_linux do" => (Some(TargetOs::Linux), None),
+        "on_arm do" => (None, Some(TargetArch::Arm64)),
+        "on_intel do" => (None, Some(TargetArch::X86_64)),
+        _ => return None,
+    };
+    Some(BlockFrame { os, arch })
+}
+
+fn block_events(
     line: &str,
     mut start: usize,
     separators: &[usize],
-    expression_openers: &[usize],
-) -> Option<BlockFrame> {
-    let code = line[start..].trim();
-    if code == "on_macos do" {
-        return Some(BlockFrame {
-            os: Some(TargetOs::Macos),
-            arch: None,
-        });
-    }
-    if code == "on_linux do" {
-        return Some(BlockFrame {
-            os: Some(TargetOs::Linux),
-            arch: None,
-        });
-    }
-    if code == "on_arm do" {
-        return Some(BlockFrame {
-            os: None,
-            arch: Some(TargetArch::Arm64),
-        });
-    }
-    if code == "on_intel do" {
-        return Some(BlockFrame {
-            os: None,
-            arch: Some(TargetArch::X86_64),
-        });
-    }
-    let mut open = 0usize;
-    for end in separators.iter().copied().chain(std::iter::once(line.len())) {
+    keywords: &[(usize, BlockKeyword)],
+) -> Vec<BlockEvent> {
+    let mut events = Vec::new();
+    let mut keywords = keywords.iter().peekable();
+    let body_start = start;
+    for end in separators
+        .iter()
+        .copied()
+        .filter(|&end| end >= body_start)
+        .chain(std::iter::once(line.len()))
+    {
         let untrimmed = &line[start..end];
         let statement = untrimmed.trim();
-        if starts_block_keyword(statement) || ends_with_do(statement) {
-            open += 1;
-        }
-        // The body of an endless method may start at a recorded expression opener.
         let statement_start = end - untrimmed.trim_start().len();
-        open += expression_openers
-            .iter()
-            .filter(|&&i| (statement_start + 1..end).contains(&i))
-            .count();
-        // A bare method declaration such as `def end` uses `end` as its name.
-        if closes_block(statement)
-            || (!statement.starts_with("def ")
-                && (statement.ends_with(" end") || statement.ends_with("\tend")))
+        let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
+        let mut loop_header = matches!(first, "while" | "until" | "for");
+        if loop_header
+            || matches!(
+                first,
+                "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
+            )
         {
-            open = open.saturating_sub(1);
+            events.push(BlockEvent::Open(if is_formula_class(statement) {
+                BlockKind::Formula
+            } else {
+                BlockKind::Other
+            }));
+        }
+
+        // Consume the ordered lexical offsets once as statement boundaries advance.
+        while let Some(&(offset, keyword)) = keywords.next_if(|&&(offset, _)| offset < end) {
+            if offset < statement_start {
+                continue;
+            }
+            match keyword {
+                BlockKeyword::Expression if offset > statement_start => {
+                    events.push(BlockEvent::Open(BlockKind::Other))
+                }
+                BlockKeyword::Do if loop_header => loop_header = false,
+                // A declaration such as `def end` uses the keyword as its name.
+                BlockKeyword::Do if line[statement_start..offset].trim_end() != "def" => {
+                    let kind =
+                        platform_block(statement).map_or(BlockKind::Other, BlockKind::Platform);
+                    events.push(BlockEvent::Open(kind));
+                }
+                BlockKeyword::End if line[statement_start..offset].trim_end() != "def" => {
+                    events.push(BlockEvent::Close)
+                }
+                _ => {}
+            }
         }
         start = end + 1;
     }
-    if open > 0 {
-        return Some(BlockFrame {
-            os: None,
-            arch: None,
-        });
-    }
-    None
+    events
 }
 
 fn depends_on_arch(code: &str) -> Option<TargetArch> {
@@ -875,14 +967,33 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
 }
 
 fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSlot>> {
-    let mut scopes = vec![(0, BlockFrame { os: None, arch: None })];
+    let empty = BlockFrame {
+        os: None,
+        arch: None,
+    };
+    let mut scopes = vec![(0, empty, false)];
     let mut scope = 0;
     let mut pending_url: Option<String> = None;
     let mut slots: Vec<ShaSlot> = Vec::new();
     let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
 
-    for CodeLine { index: line_index, line, code, block, .. } in ruby_lines(source)? {
+    for CodeLine {
+        index: line_index,
+        line,
+        code,
+        brace_depth,
+        events,
+        inline_url,
+        ..
+    } in ruby_lines(source)?.0
+    {
+        if inline_url {
+            return Err(
+                "url declaration must be on its own line inside a modeled platform block"
+                    .to_string(),
+            );
+        }
         if let Some(parsed) = sha_line(line) {
             let sha_offset = parsed.ok_or_else(|| {
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
@@ -907,31 +1018,38 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
+            if !scopes[scope].2 || brace_depth != 0 {
+                return Err(
+                    "url declaration is outside modeled formula platform blocks".to_string()
+                );
+            }
             pending_url = Some(asset_from_url(raw_url, target_version)?);
             continue;
         }
 
-        if closes_block(code) {
-            if pending_url.is_some() {
-                return Err("url declaration is missing a matching sha256 line".to_string());
-            }
-            scope = scopes[scope].0;
-            continue;
-        }
         if let Some(arch) = depends_on_arch(code) {
             let frame = &mut scopes[scope].1;
             if frame.arch.is_some_and(|existing| existing != arch) {
                 return Err("conflicting architecture constraints in formula block".to_string());
             }
             frame.arch = Some(arch);
-            continue;
         }
-        if let Some(frame) = block {
+        for event in events {
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
-            scopes.push((scope, frame));
-            scope = scopes.len() - 1;
+            match event {
+                BlockEvent::Close => scope = scopes[scope].0,
+                BlockEvent::Open(kind) => {
+                    let (frame, modeled) = match kind {
+                        BlockKind::Formula => (empty, scope == 0 && brace_depth == 0),
+                        BlockKind::Platform(frame) => (frame, scopes[scope].2 && brace_depth == 0),
+                        BlockKind::Other => (empty, false),
+                    };
+                    scopes.push((scope, frame, modeled));
+                    scope = scopes.len() - 1;
+                }
+            }
         }
     }
 
@@ -944,7 +1062,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     // Parents precede children. Resolve inherited constraints after all declarations
     // have been collected, including dependencies written after a URL or child block.
     for index in 1..scopes.len() {
-        let (parent, frame) = scopes[index];
+        let (parent, frame, _) = scopes[index];
         let inherited = scopes[parent].1;
         if inherited.arch.zip(frame.arch).is_some_and(|(a, b)| a != b) {
             return Err("conflicting architecture constraints in formula block".to_string());
@@ -968,6 +1086,9 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
 /// returning the bound archive filenames in formula order.
 pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     let target_version = formula_version_span(source)?.map(|(s, e)| &source[s..e]);
+    if let Some(version) = target_version {
+        version_tuple(version)?;
+    }
     let slots = extract_slots(source, target_version)?;
     let mut unique_shas: Vec<&str> = slots.iter().map(|s| s.current_sha.as_str()).collect();
     unique_shas.sort_unstable();
@@ -984,7 +1105,7 @@ pub fn update(
     checksums: &Checksums,
     version: Option<&str>,
 ) -> Result<()> {
-    update_with_temp(root, path, checksums, version, None)
+    update_with_temp(root, path, checksums, version, None, None)
 }
 
 fn update_with_temp(
@@ -992,6 +1113,7 @@ fn update_with_temp(
     path: &Path,
     checksums: &Checksums,
     version: Option<&str>,
+    expected_version: Option<&str>,
     temporary: Option<&CStr>,
 ) -> Result<()> {
     let map = match checksums {
@@ -1012,7 +1134,9 @@ fn update_with_temp(
     let formula = confine(root, path)?;
     let _lock = formula.lock()?;
     let input = formula.open()?;
-    let mut source = formula.read_text(&input, MAX_FORMULA_BYTES)?;
+    let bytes = formula.read_bytes(&input, MAX_FORMULA_BYTES)?;
+    let (source, trailing) = formula_text(&bytes)?;
+    let mut source = source.to_owned();
 
     let version_span = if let Some(new_ver) = version {
         let span = newer_version_span(&source, new_ver)?
@@ -1026,6 +1150,16 @@ fn update_with_temp(
         Some((_, new_ver)) => Some(new_ver),
         None => formula_version_span(&source)?.map(|(s, e)| &source[s..e]),
     };
+    if let Some(expected) = expected_version {
+        version_tuple(expected)?;
+        let current = target_version
+            .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
+        if current != expected {
+            return Err(format!(
+                "expected formula version {expected}, found {current}"
+            ));
+        }
+    }
 
     let slots = extract_slots(&source, target_version)?;
 
@@ -1101,6 +1235,8 @@ fn update_with_temp(
             &generated
         }
     };
+    let mut out = out.into_bytes();
+    out.extend_from_slice(trailing);
     formula.replace_locked(&input, &out, temporary)
 }
 
@@ -1131,7 +1267,9 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
     let mut positional: Vec<OsString> = Vec::new();
     let mut version: Option<String> = None;
     let mut check: Option<String> = None;
+    let mut expected_version: Option<String> = None;
     let mut checksums_file = None;
+    let mut seen = BTreeSet::new();
     let mut iter = args.iter().map(|arg| arg.as_ref());
     let mut only_positional = false;
     while let Some(arg) = iter.next() {
@@ -1143,9 +1281,18 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             return Ok(format!("{}\n", USAGE));
         } else if arg.as_bytes().starts_with(b"--") {
             let mut fields = arg.as_bytes().splitn(2, |&byte| byte == b'=');
-            let name = text_arg(OsStr::from_bytes(fields.next().unwrap_or_default()), "option")?;
-            if !matches!(name.as_str(), "--version" | "--check-version" | "--checksums") {
+            let name = text_arg(
+                OsStr::from_bytes(fields.next().unwrap_or_default()),
+                "option",
+            )?;
+            if !matches!(
+                name.as_str(),
+                "--version" | "--check-version" | "--checksums" | "--expected-version"
+            ) {
                 return Err(Failure::Usage(format!("unrecognized argument: {name}")));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(Failure::Usage(format!("repeated argument: {name}")));
             }
             let value = fields
                 .next()
@@ -1155,6 +1302,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             match name.as_str() {
                 "--version" => version = Some(text_arg(value, &name)?),
                 "--check-version" => check = Some(text_arg(value, &name)?),
+                "--expected-version" => expected_version = Some(text_arg(value, &name)?),
                 _ => checksums_file = Some(PathBuf::from(value)),
             }
         } else {
@@ -1167,6 +1315,11 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
         ));
     }
     let formula = PathBuf::from(positional.remove(0));
+    if expected_version.is_some() && (version.is_some() || check.is_some()) {
+        return Err(Failure::Usage(
+            "--expected-version is only for checksum-only updates".to_string(),
+        ));
+    }
     if let Some(candidate) = check {
         if version.is_some() || checksums_file.is_some() || !positional.is_empty() {
             return Err(Failure::Usage(
@@ -1174,8 +1327,12 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             ));
         }
         let formula = confine(root, &formula).map_err(Failure::Error)?;
-        let source = formula.read().map_err(Failure::Error)?;
-        let newer = is_newer(&source, &candidate).map_err(Failure::Error)?;
+        let input = formula.open().map_err(Failure::Error)?;
+        let bytes = formula
+            .read_bytes(&input, MAX_FORMULA_BYTES)
+            .map_err(Failure::Error)?;
+        let (source, _) = formula_text(&bytes).map_err(Failure::Error)?;
+        let newer = is_newer(source, &candidate).map_err(Failure::Error)?;
         return Ok(format!("{}\n", if newer { "newer" } else { "current" }));
     }
     let checksums = if let Some(sums_path) = checksums_file {
@@ -1199,7 +1356,15 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Checksums::Exact(parse_asset_pairs(&pairs).map_err(Failure::Error)?)
     };
-    update(root, &formula, &checksums, version.as_deref()).map_err(Failure::Error)?;
+    update_with_temp(
+        root,
+        &formula,
+        &checksums,
+        version.as_deref(),
+        expected_version.as_deref(),
+        None,
+    )
+    .map_err(Failure::Error)?;
     Ok(String::new())
 }
 
@@ -1319,6 +1484,14 @@ mod tests {
         assert!(!is_newer(&source, "1.9.9").unwrap());
         assert!(!is_newer(&source, "0.99.99").unwrap());
         assert!(is_newer(&source, "1.9.10-rc1").is_err());
+    }
+
+    #[test]
+    fn verify_rejects_invalid_explicit_versions() {
+        for bad in ["01.5.5".to_string(), format!("{}.5.5", "1".repeat(125))] {
+            let source = formula(&bad, &two('a', 'b'));
+            assert!(verify_formula(&source).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1497,6 +1670,24 @@ mod tests {
             verify_formula(&unscoped_os).unwrap_err(),
             format!("archive '{LINUX_INTEL}' has no enclosing OS constraint")
         );
+    }
+
+    #[test]
+    fn archives_inside_unmodeled_blocks_are_rejected() {
+        let source = formula("1.5.5", &two('a', 'b'));
+        let archive = format!("      url \"#{{BASE}}/{MAC_ARM}\"\n      sha256 \"{}\"\n", hex('a'));
+        for opener in [
+            "on_ventura do",
+            "if enabled",
+            "unless disabled",
+            "if(enabled)",
+        ] {
+            let nested = source.replace(&archive, &format!("      {opener}\n{archive}      end\n"));
+            assert_eq!(
+                verify_formula(&nested).unwrap_err(),
+                "url declaration is outside modeled formula platform blocks"
+            );
+        }
     }
 
     #[test]
@@ -1690,7 +1881,7 @@ mod tests {
     fn other_identifiers_starting_with_sha256_are_ignored() {
         let dir = Dir::new("ident");
         let source = format!(
-            "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
+            "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
             MAC_ARM,
             hex('a')
         );
@@ -1701,7 +1892,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
+                "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('b')
             )
@@ -1896,9 +2087,28 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_repeated_flags() {
+        for flag in [
+            "--version",
+            "--check-version",
+            "--checksums",
+            "--expected-version",
+        ] {
+            let repeated = format!("{flag}=1.5.6");
+            assert_eq!(
+                run(&args(&["busbar.rb", flag, "1.5.5", &repeated])),
+                Err(Failure::Usage(format!("repeated argument: {flag}")))
+            );
+        }
+    }
+
+    #[test]
     fn ruby_caveats_literals_do_not_supply_declarations() {
         let samples = [
             "    <<~EOS\n      version \"9.9.9\"\n      url \"ignored\"\n    EOS\n",
+            "    <<DATA\n__END__\nDATA\n",
+            "    \"multiline\n__END__\n    \"\n",
+            "=begin\n__END__\n=end\n",
             "    <<CAVEATS\nversion \"1.5.5\"\n  CAVEATS\nversion \"9.9.9\"\nCAVEATS\n",
             "    <<-'EOT'\n      version \"9.9.9\"\n    EOT\n",
             "    <<~\"EOT\"\n      version \"9.9.9\"\n    EOT\n",
@@ -2013,6 +2223,8 @@ mod tests {
             "for x in []; true; end",
             "def helper(x = 1)\n    version \"9.9.9\"\n  end",
             "def helper; if true; true; end\n    version \"9.9.9\"\n  end",
+            "if true; if true\n  end\n    version \"9.9.9\"\n  end",
+            "[1].each do end",
         ] {
             let with_statement = source.replace(
                 "  version \"1.5.5\"",
@@ -2033,6 +2245,9 @@ mod tests {
             "label ||= unless cond\n    \"a\"\n  end",
             "label = case value\n  when 1 then \"a\"\n  end",
             "label = begin\n    \"a\"\n  end",
+            "label = begin\n    \"x\"\n  end.to_s",
+            "label = begin\n    \"x\"\n  end.freeze",
+            "label = begin\n    \"x\"\n  end[0]",
             "label = if cond; \"a\"; end",
             "label = pick(if cond; \"a\"; end)",
             "label = [if cond\n    \"a\"\n  end]",
@@ -2046,6 +2261,16 @@ mod tests {
             assert!(is_newer(&with_statement, "1.5.6").unwrap(), "{statement}");
             assert_eq!(verify_formula(&with_statement).unwrap(), [MAC_ARM, LINUX_INTEL]);
         }
+    }
+
+    #[test]
+    fn many_expression_blocks_on_one_line_preserve_formula_depth() {
+        let source = formula("1.5.5", &two('a', 'b')).replace(
+            "  version",
+            &format!("  {}\n  version", "value = begin; 0; end; ".repeat(2_000)),
+        );
+        assert!(is_newer(&source, "1.5.6").unwrap());
+        assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
     }
 
     #[test]
@@ -2153,6 +2378,21 @@ mod tests {
     }
 
     #[test]
+    fn update_preserves_opaque_data_after_ruby_end_marker() {
+        let dir = Dir::new("ruby-end");
+        let tail = b"__END__\r\n'unmatched quote\n\xff\x00";
+        let with_data = |version, shas: &[String]| {
+            let mut source = formula(version, shas).into_bytes();
+            source.extend_from_slice(tail);
+            source
+        };
+        let path = dir.write("");
+        fs::write(&path, with_data("1.5.5", &two('a', 'b'))).unwrap();
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), with_data("1.5.6", &two('c', 'd')));
+    }
+
+    #[test]
     fn atomic_update_preserves_existing_temp_file_on_collision() {
         let dir = Dir::new("collision");
         let original = formula("1.0.0", &two('a', 'b'));
@@ -2166,13 +2406,25 @@ mod tests {
             &path,
             &exact_two('c', 'd'),
             Some("1.0.1"),
+            None,
             Some(name)
         ).is_err());
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
         assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel);
         fs::remove_file(sentinel_path).unwrap();
-        update_with_temp(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.1"), Some(name)).unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), formula("1.0.1", &two('c', 'd')));
+        update_with_temp(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.0.1"),
+            None,
+            Some(name),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            formula("1.0.1", &two('c', 'd'))
+        );
     }
 
     #[test]
@@ -2205,32 +2457,117 @@ mod tests {
     }
 
     #[test]
-    fn waiting_update_checks_the_version_after_the_directory_lock_is_released() {
+    fn waiting_updates_check_the_version_after_acquiring_the_directory_lock() {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let dir = Dir::new("locked");
+        for (flag, requested, error) in [
+            (
+                "--version",
+                "1.5.6",
+                "release version must be newer than the formula",
+            ),
+            (
+                "--expected-version",
+                "1.5.5",
+                "expected formula version 1.5.5, found 1.5.7",
+            ),
+        ] {
+            let dir = Dir::new("locked");
+            let path = dir.write(&formula("1.5.5", &two('a', 'b')));
+            dir.write_named(
+                "SHA256SUMS",
+                &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')),
+            );
+            let other = dir.write_named("busbar-admin.rb", "");
+            let handle = confine(&dir.0, &path).unwrap();
+            let lock = confine(&dir.0, &other).unwrap().lock().unwrap();
+            let root = dir.0.clone();
+            let (contended_tx, contended_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                crate::confined::LOCK_CONTENDED.with(|hook| hook.set(Some(contended_tx)));
+                run_in(
+                    &root,
+                    &args(&["busbar.rb", "--checksums", "SHA256SUMS", flag, requested]),
+                )
+            });
+            // The deadline only bounds a broken test. The failed lock attempt orders the update.
+            contended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let latest = formula("1.5.7", &two('e', 'f'));
+            handle
+                .replace_locked(
+                    &handle.open().unwrap(),
+                    latest.as_bytes(),
+                    &Confined::temporary_name(),
+                )
+                .unwrap();
+            drop(lock);
+            assert_eq!(
+                worker.join().unwrap(),
+                Err(Failure::Error(error.to_string()))
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), latest);
+        }
+    }
+
+    #[test]
+    fn expected_version_allows_checksum_only_updates_at_the_matching_version() {
+        let dir = Dir::new("expected-version");
         let path = dir.write(&formula("1.5.5", &two('a', 'b')));
-        let other = dir.write_named("busbar-admin.rb", "");
-        let handle = confine(&dir.0, &path).unwrap();
-        let lock = confine(&dir.0, &other).unwrap().lock().unwrap();
-        let root = dir.0.clone();
-        let worker_path = path.clone();
-        let (contended_tx, contended_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            crate::confined::LOCK_CONTENDED.with(|hook| hook.set(Some(contended_tx)));
-            update(&root, &worker_path, &exact_two('c', 'd'), Some("1.5.6"))
-        });
-        // The deadline only bounds a broken test. The failed lock attempt orders the update.
-        contended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let latest = formula("1.5.7", &two('e', 'f'));
-        handle.replace_locked(&handle.open().unwrap(), &latest, &Confined::temporary_name()).unwrap();
-        drop(lock);
+        let mac = pair(MAC_ARM, 'c');
+        let linux = pair(LINUX_INTEL, 'd');
         assert_eq!(
-            worker.join().unwrap().unwrap_err(),
-            "release version must be newer than the formula"
+            run_in(
+                &dir.0,
+                &args(&["busbar.rb", &mac, &linux, "--expected-version", "1.5.5"])
+            ),
+            Ok(String::new())
         );
-        assert_eq!(fs::read_to_string(path).unwrap(), latest);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            formula("1.5.5", &two('c', 'd'))
+        );
+
+        for flag in ["--version", "--check-version"] {
+            assert!(matches!(
+                run_in(
+                    &dir.0,
+                    &args(&["busbar.rb", "--expected-version", "1.5.5", flag, "1.5.6"])
+                ),
+                Err(Failure::Usage(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn manifest_with_only_native_filename_bytes_has_no_usable_entries() {
+        let mut contents = format!("{}  ", hex('a')).into_bytes();
+        contents.extend_from_slice(b"\xff.tar.gz\n");
+        assert_eq!(
+            parse_checksum_bytes(&contents).unwrap_err(),
+            "checksums file contains no usable archive entries"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_normalized_names_without_writing() {
+        let dir = Dir::new("duplicate-manifest");
+        let original = formula("1.5.5", &two('a', 'b'));
+        let path = dir.write(&original);
+        dir.write_named(
+            "SHA256SUMS",
+            &format!(
+                "{}  ./{MAC_ARM}\n{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n",
+                hex('c'),
+                hex('c'),
+                hex('d')
+            ),
+        );
+        assert!(matches!(
+            run_in(&dir.0, &args(&["busbar.rb", "--checksums", "SHA256SUMS"])),
+            Err(Failure::Error(message)) if message.contains("duplicate archive entry")
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]

@@ -161,10 +161,15 @@ impl Confined {
 
     pub fn replace(&self, contents: &str) -> Result<()> {
         let _lock = self.lock()?;
-        self.replace_locked(&self.open()?, contents, &Self::temporary_name())
+        self.replace_locked(&self.open()?, contents.as_bytes(), &Self::temporary_name())
     }
 
-    pub(crate) fn replace_locked(&self, input: &File, contents: &str, temporary: &CStr) -> Result<()> {
+    pub(crate) fn replace_locked(
+        &self,
+        input: &File,
+        contents: &[u8],
+        temporary: &CStr,
+    ) -> Result<()> {
         if contents.len() as u64 > MAX_FORMULA_BYTES {
             return Err(format!(
                 "{}: updated formula exceeds {MAX_FORMULA_BYTES} bytes",
@@ -177,7 +182,7 @@ impl Confined {
         let mut out = open_at(&self.parent, temporary, O_WRONLY | O_CREAT | O_EXCL).map_err(io)?;
         let dir = self.parent.as_raw_fd();
         let result = (|| {
-            out.write_all(contents.as_bytes()).map_err(io)?;
+            out.write_all(contents).map_err(io)?;
             out.flush().map_err(io)?;
             out.set_permissions(Permissions::from_mode(mode)).map_err(io)?;
             out.sync_all().map_err(io)?;

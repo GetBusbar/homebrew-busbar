@@ -9,19 +9,42 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ci_checks::{run_in, verify_formula, Failure, USAGE};
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{}", name));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(root).unwrap();
+        loop {
+            let dir = root.join(format!(
+                "golden-{name}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create {}: {error}", dir.display()),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
 fn set_shas_reports_exact_exit_codes_and_output() {
-    let work = scratch("cli-exit-codes");
+    let scratch = Scratch::new("cli-exit-codes");
+    let work = &scratch.0;
     fs::write(
         work.join("formula.rb"),
         "class Example < Formula\n  version \"1.5.5\"\nend\n",
@@ -31,7 +54,7 @@ fn set_shas_reports_exact_exit_codes_and_output() {
 
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_set-shas"))
-            .current_dir(&work)
+            .current_dir(work)
             .args(args)
             .output()
             .unwrap()
@@ -39,7 +62,6 @@ fn set_shas_reports_exact_exit_codes_and_output() {
     let success = run(&["formula.rb", "--check-version", "1.5.6"]);
     let usage = run(&[]);
     let failure = run(&["no-version.rb", "--check-version", "1.5.6"]);
-    fs::remove_dir_all(&work).unwrap();
 
     assert_eq!(success.status.code(), Some(0));
     assert_eq!(success.stdout.as_slice(), b"newer\n");
@@ -93,7 +115,8 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
             })
             .collect();
 
-        let work = scratch(&name);
+        let scratch = Scratch::new(&name);
+        let work = &scratch.0;
 
         // 1. --checksums SHA256SUMS in reversed order reproduces AFTER byte for byte.
         let formula = work.join("formula.rb");
@@ -112,7 +135,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
             "--version".to_string(),
             version.clone(),
         ];
-        run_in(&work, &args)
+        run_in(work, &args)
             .unwrap_or_else(|e| panic!("{}: set-shas --checksums failed: {:?}", name, e));
         let produced = fs::read(&formula).unwrap();
         assert!(
@@ -131,7 +154,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         }
         pair_args.push("--version".to_string());
         pair_args.push(version.clone());
-        run_in(&work, &pair_args)
+        run_in(work, &pair_args)
             .unwrap_or_else(|e| panic!("{}: set-shas ASSET=SHA256 failed: {:?}", name, e));
         let produced = fs::read(&formula).unwrap();
         assert!(
@@ -149,7 +172,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         positional_args.push("--version".to_string());
         positional_args.push(version.clone());
         assert!(
-            matches!(run_in(&work, &positional_args), Err(Failure::Error(_))),
+            matches!(run_in(work, &positional_args), Err(Failure::Error(_))),
             "{}: bare positional checksums should be rejected",
             name
         );
@@ -158,7 +181,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         // 4. BEFORE is older than the version, AFTER is current.
         let check = |file: &Path| {
             run_in(
-                &work,
+                work,
                 &[
                     file.to_string_lossy().into_owned(),
                     "--check-version".to_string(),
@@ -171,7 +194,6 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         assert_eq!(check(&work.join("after.rb")), "current\n", "{}", name);
         fs::write(work.join("before.rb"), &before).unwrap();
         assert_eq!(check(&work.join("before.rb")), "newer\n", "{}", name);
-        let _ = fs::remove_dir_all(&work);
     }
 }
 
