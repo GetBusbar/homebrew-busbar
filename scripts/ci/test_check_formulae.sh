@@ -15,6 +15,13 @@ reject() {
   fi
 }
 
+with_extra_test() {
+  awk '
+    /^end$/ { print "  test do\n    assert true\n  end" }
+    { print }
+  ' "$1"
+}
+
 sh scripts/ci/check_formulae.sh >/dev/null
 sed 's/^class Busbar </class Busbaar </' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject "expected 'class Busbar < Formula' for busbar.rb"
@@ -93,11 +100,22 @@ cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 for binary in busbar busbar-admin; do
   sed '/^[[:blank:]]*assert_match/d' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
   reject "test block must assert the installed $binary version"
+  with_extra_test "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
+  reject "Formula/$binary.rb: expected exactly one class-level test block"
   cp "Formula/$binary.rb" "$tmp/Formula/$binary.rb"
 done
 sed 's@/busbar-admin --version@/busbar --version@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 reject 'test block must assert the installed busbar-admin version'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
+with_extra_test core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'core-submission/busbar.rb: expected exactly one class-level test block'
+
+for edit in '/^  head /d' '/^  head /s/branch: "main"/branch: "other"/' \
+  '/^  head /s@GetBusbar/busbar.git@example/busbar.git@'; do
+  sed "$edit" core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+  reject 'expected one class-level head "https://github.com/GetBusbar/busbar.git", branch: "main"'
+done
 
 sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call system "cargo", "install", *std_cargo_args'

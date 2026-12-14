@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ci_checks::{run_in, verify_formula, Failure, USAGE};
+use ci_checks::{formula_version, run_in, verify_formula, Failure, USAGE};
 
 struct Scratch(PathBuf);
 
@@ -224,10 +224,9 @@ fn live_tap_formulae_have_valid_arch_url_bindings() {
     );
 
     let admin_src = fs::read_to_string(repo_root.join("Formula/busbar-admin.rb")).unwrap();
-    let version = admin_src
-        .lines()
-        .find_map(|line| line.strip_prefix("  version \"")?.strip_suffix('"'))
-        .unwrap();
+    let version = formula_version(&admin_src)
+        .expect("admin formula should parse")
+        .expect("admin formula should declare a version");
     let admin_assets = verify_formula(&admin_src).unwrap();
     assert_eq!(
         admin_assets,

@@ -160,7 +160,7 @@ def declarations(node, name)
                 (name == "sha256" || self_reference?(node[1]))
             when :method_add_arg
               receiver = node[1]
-              %w[version depends_on].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
+              %w[version depends_on head].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
                 ((receiver[0] == :fcall && receiver.dig(1, 1) == name) ||
                  (receiver[0] == :call && receiver.dig(3, 1) == name && self_reference?(receiver[1])))
             end
@@ -325,46 +325,73 @@ end
 
 def test_blocks(statements)
   statements.select do |node|
-    node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
-      node.dig(1, 1, 0) == :fcall && node.dig(1, 1, 1, 1) == "test" &&
-      node.dig(1, 2) == [] && node.dig(2, 0) == :do_block
+    next false unless node[0] == :method_add_block
+
+    call = node[1]
+    call = call[1] if call[0] == :method_add_arg
+    case call[0]
+    when :fcall, :command
+      call.dig(1, 1) == "test"
+    when :call, :command_call
+      self_reference?(call[1]) && call.dig(3, 1) == "test"
+    end
   end
 end
 
+def test_body(test)
+  test.dig(2, 0) == :do_block ? test.dig(2, 2, 1) : test.dig(2, 2)
+end
+
 def verify_prebuilt_test(statements, binary)
+  tests = test_blocks(statements)
+  raise "expected exactly one class-level test block" unless tests.length == 1
+
   assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/%s --version"))}
   expected = without_token_positions(Ripper.sexp(assertion % [binary, binary]).dig(1, 0))
-  tests = test_blocks(statements)
-  valid = !tests.empty? && tests.all? do |test|
-    test.dig(2, 2, 1).any? { |node| without_token_positions(node) == expected }
-  end
+  valid = test_body(tests.first).any? { |node| without_token_positions(node) == expected }
   raise "test block must assert the installed #{binary} version" unless valid
 end
 
 def verify_source_test(statements)
-  head_tests = test_blocks(statements).select { |node| calls_version_head?(node.dig(2, 2)) }
-  raise "source formula test block must call version.head?" if head_tests.empty?
+  tests = test_blocks(statements)
+  raise "expected exactly one class-level test block" unless tests.length == 1
+  test = tests.first
+  raise "source formula test block must call version.head?" unless calls_version_head?(test.dig(2, 2))
 
-  valid = head_tests.any? do |test|
-    body = test.dig(2, 2, 1)
-    body.each_with_index.any? do |node, index|
-      args = command(node, "assert_match")
-      next false unless args.is_a?(Array) && args.size == 2
-      previous = body[index - 1] if index.positive?
-      next false unless source_test_matcher?(args[0], previous)
+  body = test_body(test)
+  valid = body.each_with_index.any? do |node, index|
+    args = command(node, "assert_match")
+    next false unless args.is_a?(Array) && args.size == 2
+    previous = body[index - 1] if index.positive?
+    next false unless source_test_matcher?(args[0], previous)
 
-      output = args[1]
-      next false unless output[0] == :method_add_arg && output.dig(1, 0) == :fcall &&
-                        output.dig(1, 1, 1) == "shell_output" && output.dig(2, 0) == :arg_paren &&
-                        output.dig(2, 1, 0) == :args_add_block && output.dig(2, 1, 2) == false
+    output = args[1]
+    next false unless output[0] == :method_add_arg && output.dig(1, 0) == :fcall &&
+                      output.dig(1, 1, 1) == "shell_output" && output.dig(2, 0) == :arg_paren &&
+                      output.dig(2, 1, 0) == :args_add_block && output.dig(2, 1, 2) == false
 
-      interpolation, suffix, *extra = string_parts(output.dig(2, 1, 1))
-      extra.empty? && interpolation&.first == :string_embexpr && interpolation[1].size == 1 &&
-        interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "bin" &&
-        suffix&.first == :@tstring_content && suffix[1] == "/busbar --version"
-    end
+    interpolation, suffix, *extra = string_parts(output.dig(2, 1, 1))
+    extra.empty? && interpolation&.first == :string_embexpr && interpolation[1].size == 1 &&
+      interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "bin" &&
+      suffix&.first == :@tstring_content && suffix[1] == "/busbar --version"
   end
   raise 'source formula test block must assert_match against shell_output("#{bin}/busbar --version") with an anchored version regex' unless valid
+end
+
+def verify_source_head(statements, tree)
+  declaration = 'head "https://github.com/GetBusbar/busbar.git", branch: "main"'
+  expected_args = Ripper.sexp(declaration).dig(1, 0, 2)
+  heads = declarations(tree, "head")
+  head = heads.first
+  args = case head&.first
+         when :command then head[2]
+         when :command_call then head[4]
+         when :method_add_arg then head.dig(2, 1)
+         end
+  unless heads.length == 1 && statements.any? { |node| node.equal?(head) } &&
+         without_token_positions(args) == without_token_positions(expected_args)
+    raise "expected one class-level #{declaration}"
+  end
 end
 
 path, release_repo = ARGV
@@ -414,6 +441,7 @@ begin
     raise "incorrect platform archive set" unless assets.sort == expected.sort
   else
     verify_source_archive(statements, tree, version)
+    verify_source_head(statements, tree)
     verify_source_install(statements)
     verify_source_test(statements)
   end
