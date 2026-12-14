@@ -44,6 +44,10 @@ Version and checksum updates must refer to the approved release artifacts.
 
 `set-shas` serializes cooperating release writers with a per-directory lock and
 checks the formula's identity and contents before renaming the staged update.
+For checksum-only updates of a versioned formula, pass `--expected-version VERSION`
+with the version the checksums came from. The tool checks that version against
+the formula under the directory lock. Use `--version VERSION` to advance the formula
+to a new release and update its checksums together.
 Manual editor saves require exclusive access to the checkout. Wait for all
 `set-shas` runs to finish before saving and keep them stopped until the save
 completes. POSIX `renameat` cannot atomically compare and replace the file, so an
