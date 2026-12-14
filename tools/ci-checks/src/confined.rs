@@ -230,6 +230,10 @@ impl Confined {
 /// Rejects parent traversal and opens every directory component without following symlinks.
 pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
     let io = |e| format!("{}: {}", path.display(), e);
+    let raw_path = path.as_os_str().as_bytes();
+    if raw_path.ends_with(b"/") || raw_path.ends_with(b"/.") {
+        return Err(format!("{}: expected a regular file path", path.display()));
+    }
     if path.components().any(|c| c == Component::ParentDir) {
         return Err(format!("{}: path must not contain '..' components", path.display()));
     }

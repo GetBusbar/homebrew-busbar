@@ -19,9 +19,9 @@ def dependency(node)
     next unless arg[0] == :bare_assoc_hash
 
     arg[1].each do |assoc|
-      next unless assoc.dig(1, 1) == "arch:"
+      next unless assoc[0] == :assoc_new && assoc.dig(1, 0) == :@label && assoc.dig(1, 1) == "arch:"
 
-      arch = assoc.dig(2, 1, 1, 1)
+      arch = assoc.dig(2, 1, 1, 1) if assoc.dig(2, 0) == :symbol_literal
       raise "unsupported depends_on arch constraint" unless %w[arm64 x86_64].include?(arch)
 
       return arch.to_sym
@@ -70,7 +70,7 @@ def verify_archive(asset, os, arch)
   end
 end
 
-def verify_scope(statements, version, assets, validated_urls, os = nil, arch = nil)
+def verify_scope(statements, version, assets, validated_urls, validated_shas, os = nil, arch = nil)
   constraints = ([arch] + statements.map { |node| dependency(node) }).compact.uniq
   raise "conflicting architecture constraints" if constraints.size > 1
 
@@ -91,6 +91,7 @@ def verify_scope(statements, version, assets, validated_urls, os = nil, arch = n
 
       verify_archive(pending, os, arch)
       assets << pending
+      validated_shas << node
       pending = nil
     elsif args
       raise "sha256 is missing a preceding url"
@@ -108,7 +109,8 @@ def verify_scope(statements, version, assets, validated_urls, os = nil, arch = n
         raise "conflicting platform blocks"
       end
 
-      verify_scope(node.dig(2, 2, 1), version, assets, validated_urls, block_os || os, block_arch || arch)
+      verify_scope(node.dig(2, 2, 1), version, assets, validated_urls, validated_shas,
+                   block_os || os, block_arch || arch)
     end
   end
   raise "url is missing a following valid sha256" if pending
@@ -117,23 +119,30 @@ end
 def declarations(node, name)
   return [] unless node.is_a?(Array)
 
-  case node[0]
-  when :command
-    return [node] if node.dig(1, 1) == name
-  when :command_call
-    return [node] if node.dig(1, 1, 1) == "self" && node.dig(3, 1) == name
-  when :method_add_arg
-    receiver = node[1]
-    if name != "url" && node.dig(2, 0) == :arg_paren && node.dig(2, 1)
-      return [node] if receiver[0] == :fcall && receiver.dig(1, 1) == name
-      return [node] if receiver[0] == :call && receiver.dig(1, 1, 1) == "self" && receiver.dig(3, 1) == name
-    end
-  when :fcall, :vcall
-    return [node] if name == "url" && node.dig(1, 1) == name
-  when :call
-    return [node] if name == "url" && node.dig(1, 1, 1) == "self" && node.dig(3, 1) == name
-  end
-  node.flat_map { |child| declarations(child, name) }
+  matched = case node[0]
+            when :command
+              node.dig(1, 1) == name
+            when :fcall, :vcall
+              name != "version" && node.dig(1, 1) == name
+            when :command_call, :call
+              (node[0] == :command_call || name != "version") && node.dig(3, 1) == name &&
+                (name == "sha256" || self_reference?(node[1]))
+            when :method_add_arg
+              receiver = node[1]
+              name == "version" && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
+                ((receiver[0] == :fcall && receiver.dig(1, 1) == name) ||
+                 (receiver[0] == :call && receiver.dig(3, 1) == name && self_reference?(receiver[1])))
+            end
+  found = matched ? [node] : []
+  found.concat(node.flat_map { |child| declarations(child, name) })
+end
+
+def self_reference?(node)
+  node[0] == :var_ref && node.dig(1, 0) == :@kw && node.dig(1, 1) == "self"
+end
+
+def sha256_declarations(tree)
+  declarations(tree, "sha256")
 end
 
 def verify_version(statements, tap_formula)
@@ -184,17 +193,20 @@ def verify_base(statements, version_index, release_repo)
   end
 end
 
-def verify_source_archive(statements)
-  urls = declarations(statements, "url")
+def verify_source_archive(statements, tree)
+  urls = declarations(tree, "url")
   index = statements.index { |node| node.equal?(urls.first) }
   url = index && string_parts(command(statements[index], "url"))
   following = index && statements.drop(index + 1).find { |node| node != [:void_stmt] }
   sha = string_parts(command(following, "sha256"))
-  stable_shas = declarations(statements, "sha256")
+  stable_shas = sha256_declarations(tree)
   unless urls.size == 1 && url && url.size == 1 && url[0][0] == :@tstring_content &&
          stable_shas.size == 1 && stable_shas.first.equal?(following) &&
-         sha.size == 1 && sha[0][0] == :@tstring_content && sha[0][1].match?(/\A[0-9a-f]{64}\z/i)
+         sha.size == 1 && sha[0][0] == :@tstring_content && sha[0][1].match?(/\A[0-9a-f]{64}\z/)
     raise "expected one class-level stable url followed by a literal sha256"
+  end
+  unless url[0][1].match?(%r{\Ahttps://github\.com/GetBusbar/busbar/archive/refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.tar\.gz\z})
+    raise "expected the approved GetBusbar/busbar stable source archive URL"
   end
 end
 
@@ -262,9 +274,13 @@ begin
     verify_base(statements, version_index, release_repo)
     assets = []
     validated_urls = []
-    verify_scope(statements, version, assets, validated_urls)
+    validated_shas = []
+    verify_scope(statements, version, assets, validated_urls, validated_shas)
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
+    end
+    unless sha256_declarations(tree).map(&:object_id).sort == validated_shas.map(&:object_id).sort
+      raise "unvalidated sha256 declarations outside modeled url/sha256 pairs"
     end
 
     expected = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
@@ -273,7 +289,7 @@ begin
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
     raise "incorrect platform archive set" unless assets.sort == expected.sort
   else
-    verify_source_archive(statements)
+    verify_source_archive(statements, tree)
     verify_source_install(statements)
   end
 rescue RuntimeError, SystemCallError => e
