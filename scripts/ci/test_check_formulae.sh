@@ -233,6 +233,8 @@ cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 sed 's/depends_on arch: :x86_64/depends_on :arch => :x86_64/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+sed 's/depends_on arch: :x86_64/depends_on({ arch: :x86_64 })/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
 awk '

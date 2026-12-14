@@ -461,6 +461,7 @@ enum BlockKind {
     Formula,
     Platform(BlockFrame),
     LexicalScope,
+    Closure(usize),
     Other,
 }
 
@@ -552,7 +553,26 @@ fn identifier_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '?')
 }
 
-fn regex_opener(prefix: &str, tail: &[u8], locals: &BTreeSet<&str>) -> bool {
+fn operand_before_operator(before: &str, is_local: impl FnOnce(&str) -> bool) -> bool {
+    if before.ends_with([')', ']', '}', '\'', '"', '`']) {
+        return true;
+    }
+    let token = before
+        .rsplit(|c: char| !identifier_char(c))
+        .next()
+        .unwrap_or("");
+    let qualifier = &before[..before.len() - token.len()];
+    token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c.is_uppercase())
+        || token.starts_with(['@', '$'])
+        || matches!(token, "nil" | "true" | "false" | "self")
+        || token.strip_prefix('?').is_some_and(|value| value.chars().count() == 1)
+        || (!qualifier.ends_with(['.', ':']) && is_local(token))
+}
+
+fn regex_opener(prefix: &str, tail: &[u8], is_local: impl FnOnce(&str) -> bool) -> bool {
     if tail.first() == Some(&b'=') {
         return false;
     }
@@ -564,22 +584,13 @@ fn regex_opener(prefix: &str, tail: &[u8], locals: &BTreeSet<&str>) -> bool {
     {
         return true;
     }
-    if before.ends_with([')', ']', '}', '\'', '"', '`']) {
+    if operand_before_operator(before, is_local) {
         return false;
     }
     let token = before
         .rsplit(|c: char| !identifier_char(c))
         .next()
         .unwrap_or("");
-    // Numeric and character literals, sigiled variables, and known local
-    // variables are operands in this position.
-    if token.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        || token.starts_with(['@', '$'])
-        || token.strip_prefix('?').is_some_and(|value| value.chars().count() == 1)
-        || (locals.contains(token) && !before[..before.len() - token.len()].ends_with(['.', ':']))
-    {
-        return false;
-    }
     if matches!(
         token,
         "match" | "assert_match" | "sub" | "gsub" | "if" | "unless" | "when"
@@ -613,6 +624,108 @@ fn formal_parameter(tail: &str) -> Option<&str> {
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()?;
     name.starts_with(|c: char| c.is_lowercase() || c == '_').then_some(name)
+}
+
+struct BlockParameters {
+    opener: usize,
+    nesting: usize,
+    expected: bool,
+}
+
+impl BlockParameters {
+    fn consume<'a>(&mut self, tail: &'a str, locals: &mut BTreeSet<&'a str>) -> bool {
+        let byte = tail.as_bytes()[0];
+        if self.expected && !byte.is_ascii_whitespace() && byte != b'#' {
+            locals.extend(formal_parameter(tail));
+            self.expected = false;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => self.nesting += 1,
+            b')' | b']' | b'}' => self.nesting = self.nesting.saturating_sub(1),
+            b',' | b';' if self.nesting == 0 => self.expected = true,
+            b'|' if self.nesting == 0 => return true,
+            _ => {}
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct LocalScopes<'a> {
+    lexical: Vec<BTreeSet<&'a str>>,
+    parameters: BTreeMap<usize, BTreeSet<&'a str>>,
+    braces: Vec<usize>,
+    blocks: Vec<LocalBlock>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalBlock {
+    Lexical(usize),
+    Closure(usize),
+    Other,
+}
+
+impl LocalBlock {
+    fn new(kind: BlockKind, line_start: usize) -> Self {
+        match kind {
+            BlockKind::Formula | BlockKind::LexicalScope => Self::Lexical(line_start),
+            BlockKind::Closure(offset) => Self::Closure(line_start + offset),
+            _ => Self::Other,
+        }
+    }
+}
+
+impl LocalScopes<'_> {
+    fn parameter_is_local(
+        &self,
+        name: &str,
+        line_start: usize,
+        prefix: &str,
+        separators: &[usize],
+        keywords: &[(usize, BlockKeyword)],
+    ) -> bool {
+        if !self.parameters.values().any(|locals| locals.contains(name)) {
+            return false;
+        }
+        // The operator can share a line with a do or end whose events have
+        // yet to be applied to the persistent scopes.
+        let current_blocks;
+        let blocks = if keywords.is_empty() {
+            &self.blocks
+        } else {
+            current_blocks = block_events(prefix, 0, separators, keywords)
+                .into_iter()
+                .fold(self.blocks.clone(), |mut blocks, event| {
+                    match event {
+                        BlockEvent::Open(kind) => blocks.push(LocalBlock::new(kind, line_start)),
+                        BlockEvent::Close => {
+                            blocks.pop();
+                        }
+                    }
+                    blocks
+                });
+            &current_blocks
+        };
+        let contains = |opener: &usize| {
+            self.parameters.get(opener).is_some_and(|locals| locals.contains(name))
+        };
+        let mut lexical_start = 0;
+        for block in blocks.iter().rev() {
+            match block {
+                LocalBlock::Lexical(start) => {
+                    lexical_start = *start;
+                    break;
+                }
+                LocalBlock::Closure(opener) if contains(opener) => return true,
+                _ => {}
+            }
+        }
+        self.braces
+            .iter()
+            .rev()
+            .take_while(|&&opener| opener >= lexical_start)
+            .any(contains)
+    }
 }
 
 fn inline_formula_declaration(code: &str) -> Option<&'static str> {
@@ -680,8 +793,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
     let mut brace_depth = 0usize;
-    let mut local_scopes = vec![BTreeSet::new()];
-    let mut lexical_blocks = Vec::new();
+    let mut local_scopes = LocalScopes {
+        lexical: vec![BTreeSet::new()],
+        ..LocalScopes::default()
+    };
+    let mut block_parameters: Option<BlockParameters> = None;
     let mut in_parameters = false;
     let mut bare_parameters = false;
     let mut parameter_expected = false;
@@ -748,6 +864,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut inline_declaration = None;
         let mut version_call = false;
         let mut sha_call = false;
+        let mut block_parameter_start = None;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
@@ -812,13 +929,59 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 }
                 if parameter_expected && !byte.is_ascii_whitespace() && byte != b'#' {
                     let locals = if continued_parameters {
-                        local_scopes.last_mut().unwrap()
+                        local_scopes.lexical.last_mut().unwrap()
                     } else {
                         &mut method_locals
                     };
                     locals.extend(formal_parameter(&line[i..]));
                     parameter_expected = false;
                 }
+                if let Some((pipe, opener)) = block_parameter_start.filter(|&(pipe, _)| pipe == i) {
+                    block_parameter_start = None;
+                    let empty = line[pipe..].starts_with("||");
+                    if !empty {
+                        local_scopes.parameters.entry(opener).or_default();
+                        block_parameters = Some(BlockParameters {
+                            opener,
+                            nesting: 0,
+                            expected: true,
+                        });
+                    }
+                    i += if empty { 2 } else { 1 };
+                    continue;
+                }
+                if let Some(parameters) = block_parameters
+                    .as_mut()
+                    .filter(|_| i < line.len() && line.is_char_boundary(i))
+                {
+                    if byte == b'|' && line[i..].starts_with("||") {
+                        i += 2;
+                        continue;
+                    }
+                    let locals = local_scopes
+                        .parameters
+                        .get_mut(&parameters.opener)
+                        .ok_or_else(|| "unclosed Ruby block parameter list".to_string())?;
+                    if parameters.consume(&line[i..], locals) {
+                        block_parameters = None;
+                        i += 1;
+                        continue;
+                    }
+                    if byte == b';' {
+                        i += 1;
+                        continue;
+                    }
+                }
+                let is_local = |name: &str| {
+                    if def_header.is_some() {
+                        method_locals.contains(name)
+                    } else {
+                        local_scopes.lexical.last().unwrap().contains(name)
+                            || local_scopes.parameter_is_local(
+                                name, start, &line[..i], &separators, &block_keywords,
+                            )
+                    }
+                };
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => {
@@ -860,7 +1023,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         }
                         separators.push(i);
                     }
-                    b'=' if !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
+                    b'=' if block_parameters.is_none()
+                        && !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
                         if continued_parameters
                             && parameter_list_end.is_some_and(|end| line[end..i].trim().is_empty())
                         {
@@ -879,20 +1043,28 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         } else if def_header.is_some() {
                             method_locals.extend(assignment_local(&line[..i]));
                         } else if let Some(name) = assignment_local(&line[..i]) {
-                            local_scopes.last_mut().unwrap().insert(name);
+                            if !local_scopes.parameter_is_local(
+                                name, start, &line[..i], &separators, &block_keywords,
+                            ) {
+                                local_scopes.lexical.last_mut().unwrap().insert(name);
+                            }
                         }
                     }
-                    b'{' => brace_depth += 1,
-                    b'}' => brace_depth = brace_depth.saturating_sub(1),
-                    b'/' if regex_opener(
-                        &line[..i],
-                        &bytes[i + 1..],
-                        if def_header.is_some() {
-                            &method_locals
-                        } else {
-                            local_scopes.last().unwrap()
-                        },
-                    ) => {
+                    b'{' => {
+                        brace_depth += 1;
+                        local_scopes.braces.push(start + i);
+                        let tail = line[i + 1..].trim_start();
+                        if tail.starts_with('|') {
+                            block_parameter_start = Some((line.len() - tail.len(), start + i));
+                        }
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if let Some(opener) = local_scopes.braces.pop() {
+                            local_scopes.parameters.remove(&opener);
+                        }
+                    }
+                    b'/' if regex_opener(&line[..i], &bytes[i + 1..], is_local) => {
                         regex_class = Some(false);
                     }
                     b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
@@ -908,8 +1080,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         end = i;
                         break;
                     }
-                    b'<' if i == 0 || bytes[i - 1].is_ascii_whitespace()
-                        || matches!(bytes[i - 1], b'(' | b',' | b'=' | b'[') =>
+                    b'<' if bytes[i..].starts_with(b"<<")
+                        && (i == 0 || bytes[i - 1].is_ascii_whitespace()
+                            || b"(,=[{;".contains(&bytes[i - 1]))
+                        && !operand_before_operator(line[..i].trim_end(), is_local) =>
                     {
                         if let Some((heredoc, consumed)) = heredoc_opener(&line[i..]) {
                             heredocs.push_back(heredoc);
@@ -967,6 +1141,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         }) =>
                     {
                         block_keywords.push((i, BlockKeyword::Do));
+                        let tail = line[i + 2..].trim_start();
+                        if tail.starts_with('|') {
+                            block_parameter_start = Some((line.len() - tail.len(), start + i));
+                        }
                     }
                     _ => {}
                 }
@@ -1015,20 +1193,26 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             for event in &events {
                 match event {
                     BlockEvent::Open(kind) => {
-                        let lexical = matches!(kind, BlockKind::Formula | BlockKind::LexicalScope);
-                        lexical_blocks.push(lexical);
-                        if lexical {
+                        let block = LocalBlock::new(*kind, start);
+                        local_scopes.blocks.push(block);
+                        if matches!(block, LocalBlock::Lexical(_)) {
                             let locals = if endless_body_start.is_none() {
                                 std::mem::take(&mut method_locals)
                             } else {
                                 BTreeSet::new()
                             };
-                            local_scopes.push(locals);
+                            local_scopes.lexical.push(locals);
                         }
                     }
                     BlockEvent::Close => {
-                        if lexical_blocks.pop() == Some(true) {
-                            local_scopes.pop();
+                        match local_scopes.blocks.pop() {
+                            Some(LocalBlock::Lexical(_)) => {
+                                local_scopes.lexical.pop();
+                            }
+                            Some(LocalBlock::Closure(opener)) => {
+                                local_scopes.parameters.remove(&opener);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1067,7 +1251,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     if in_parameters || bare_parameters {
         return Err("unclosed Ruby method parameter list".to_string());
     }
-    if !lexical_blocks.is_empty() {
+    if block_parameters.is_some() {
+        return Err("unclosed Ruby block parameter list".to_string());
+    }
+    if !local_scopes.blocks.is_empty() {
         return Err("unclosed Ruby block".to_string());
     }
     Ok((result, data_marker))
@@ -1185,8 +1372,8 @@ fn block_events(
                 BlockKeyword::Do if loop_header => loop_header = false,
                 // A declaration such as `def end` uses the keyword as its name.
                 BlockKeyword::Do if line[statement_start..offset].trim_end() != "def" => {
-                    let kind =
-                        platform_block(statement).map_or(BlockKind::Other, BlockKind::Platform);
+                    let kind = platform_block(statement)
+                        .map_or(BlockKind::Closure(offset), BlockKind::Platform);
                     events.push(BlockEvent::Open(kind));
                 }
                 BlockKeyword::End if line[statement_start..offset].trim_end() != "def" => {
@@ -1200,7 +1387,7 @@ fn block_events(
     events
 }
 
-fn arch_dependency_arguments(code: &str) -> Option<(&str, bool)> {
+fn arch_dependency_arguments(code: &str) -> Option<&str> {
     let tail = code.strip_prefix("depends_on")?;
     if !tail.starts_with([' ', '\t', '(']) {
         return None;
@@ -1208,27 +1395,39 @@ fn arch_dependency_arguments(code: &str) -> Option<(&str, bool)> {
     let tail = tail.trim_start();
     let parenthesized = tail.starts_with('(');
     let arguments = tail.strip_prefix('(').map_or(tail, str::trim_start);
+    let braced = parenthesized && arguments.starts_with('{');
+    let arguments = if braced {
+        arguments[1..].trim_start()
+    } else {
+        arguments
+    };
     let value = arguments.strip_prefix("arch:").or_else(|| {
         arguments
             .strip_prefix(":arch")?
             .trim_start()
             .strip_prefix("=>")
     })?;
-    Some((value.trim_start(), parenthesized))
+    let value = value.trim_start();
+    let value = if parenthesized {
+        value.strip_suffix(')').map_or("", str::trim_end)
+    } else {
+        value
+    };
+    let value = if braced {
+        value.strip_suffix('}').map_or("", str::trim_end)
+    } else {
+        value
+    };
+    Some(value)
 }
 
 fn depends_on_arch(code: &str) -> Result<Option<TargetArch>> {
-    let Some((argument, parenthesized)) = arch_dependency_arguments(code) else {
+    let Some(value) = arch_dependency_arguments(code) else {
         return Ok(None);
     };
-    let value = if parenthesized {
-        argument.strip_suffix(')').map(str::trim_end)
-    } else {
-        Some(argument)
-    };
     match value {
-        Some(":x86_64") => Ok(Some(TargetArch::X86_64)),
-        Some(":arm64") => Ok(Some(TargetArch::Arm64)),
+        ":x86_64" => Ok(Some(TargetArch::X86_64)),
+        ":arm64" => Ok(Some(TargetArch::Arm64)),
         _ => Err("unsupported depends_on arch constraint".to_string()),
     }
 }
@@ -1490,7 +1689,9 @@ fn extract_slots(
                     let (frame, modeled) = match kind {
                         BlockKind::Formula => (empty, scope == 0 && brace_depth == 0),
                         BlockKind::Platform(frame) => (frame, scopes[scope].2 && brace_depth == 0),
-                        BlockKind::LexicalScope | BlockKind::Other => (empty, false),
+                        BlockKind::LexicalScope | BlockKind::Closure(_) | BlockKind::Other => {
+                            (empty, false)
+                        }
                     };
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
@@ -3040,7 +3241,7 @@ mod tests {
     }
 
     #[test]
-    fn ruby_method_parameters_are_local_operands_for_division() {
+    fn ruby_method_and_block_parameters_are_local_operands_for_division() {
         let dir = Dir::new("ruby-parameter-division");
         let insert = |source: String| {
             source.replace(
@@ -3050,6 +3251,16 @@ mod tests {
                     "  def ratio(total, units = [1, 2].size)\n    total /units\n    units /2\n  end\n",
                     "  def bare_half count\n    count /2\n  end\n",
                     "  def pair a, b\n    a /2\n    b /2\n  end\n",
+                    "  def block_halves\n",
+                    "    [4].map do |count|\n      count /2\n",
+                    "      [2].map { |divisor| count /divisor }\n    end\n",
+                    "    [4].map do |a, b = [1, 2].size|\n      a /2\n      b /2\n    end\n",
+                    "    [4].map { |count| count /2 }\n",
+                    "    [4].map { |count|\n      count = 8\n      count /2\n    }\n",
+                    "    [4].map do |count| count /2 end; count /command_argument\n",
+                    "version \"9.9.9\"\n/\n",
+                    "    count /command_argument\nversion \"9.9.9\"\n/\n",
+                    "  end\n",
                     "  on_linux do",
                 ),
             )
@@ -3191,6 +3402,41 @@ mod tests {
     }
 
     #[test]
+    fn ruby_left_shifts_and_appends_do_not_open_heredocs() {
+        let dir = Dir::new("ruby-left-shift");
+        let insert = |source: String| {
+            source.replace(
+                "  on_linux do",
+                concat!(
+                    "  def shift_bits\n",
+                    "    bits = 4\n    1 <<bits\n    1.5 <<bits\n",
+                    "    bits <<bits\n    @bits <<bits\n    (BITS) <<bits\n",
+                    "    (bits) <<bits\n    bit_count() <<bits\n    [bits][0] <<bits\n",
+                    "    items = []\n    item = 'value'\n",
+                    "    items <<item\n    'prefix' <<item\n",
+                    "    {} <<item\n",
+                    "    text = <<EOS\nversion \"9.9.9\"\nEOS\n",
+                    "    puts <<EOS\nversion \"9.9.9\"\nEOS\n",
+                    "    puts(<<EOS)\nversion \"9.9.9\"\nEOS\n",
+                    "    [<<EOS, <<OTHER]\nversion \"9.9.9\"\nEOS\n",
+                    "version \"9.9.9\"\nOTHER\n",
+                    "    nil;<<EOS\nversion \"9.9.9\"\nEOS\n",
+                    "    return <<EOS\nversion \"9.9.9\"\nEOS\n",
+                    "  end\n  on_linux do",
+                ),
+            )
+        };
+        let original = insert(formula("1.5.5", &two('a', 'b')));
+        assert!(is_newer(&original, "1.5.6").unwrap());
+        let path = dir.write(&original);
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            insert(formula("1.5.6", &two('c', 'd')))
+        );
+    }
+
+    #[test]
     fn unterminated_heredoc_rejects_version_checks_and_updates() {
         let dir = Dir::new("unterminated");
         let original = formula("1.5.5", &two('a', 'b')).replace("  on_linux do", "  <<~MISSING\n  on_linux do");
@@ -3199,6 +3445,34 @@ mod tests {
         assert!(update(&dir.0, &path, &exact_two('c', 'd'), None)
             .unwrap_err().contains("unterminated Ruby heredoc"));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn braced_arch_dependencies_bind_formula_archives() {
+        let original = formula("1.5.5", &two('a', 'b'));
+        let unbraced = "depends_on arch: :x86_64";
+        for dependency in [
+            "depends_on({ arch: :x86_64 })",
+            "depends_on({ :arch => :x86_64 })",
+        ] {
+            let source = original.replace(unbraced, dependency);
+            assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
+            let dir = Dir::new("braced-arch");
+            let path = dir.write(&source);
+            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                formula("1.5.6", &two('c', 'd')).replace(unbraced, dependency)
+            );
+        }
+        for dependency in [
+            "depends_on({ arch: :x86_64 )",
+            "depends_on({ arch: :x86_64 )}",
+            "depends_on({ arch: :x86_64 }",
+            "depends_on({ arch: :x86_64, build: true })",
+        ] {
+            assert!(depends_on_arch(dependency).is_err(), "{dependency}");
+        }
     }
 
     #[test]
