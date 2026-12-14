@@ -583,7 +583,7 @@ begin
     expected << "aarch64-unknown-linux-gnu" if binary == "busbar"
     stem = binary == "busbar-admin" ? "#{binary}-v#{version}" : binary
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
-    raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).tally == targets.tally
+    raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == targets.sort
   else
     verify_scope(statements, nil, nil, nil, nil, dependencies, targets)
     verify_dependency_coverage(dependencies)
