@@ -89,6 +89,16 @@ reject 'expected a double-quoted version literal'
 sed 's/bin.install "busbar"/bin.install "bubsar"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'def install must call bin.install "busbar"'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+for binary in busbar busbar-admin; do
+  sed '/^[[:blank:]]*assert_match/d' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
+  reject "test block must assert the installed $binary version"
+  cp "Formula/$binary.rb" "$tmp/Formula/$binary.rb"
+done
+sed 's@/busbar-admin --version@/busbar --version@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'test block must assert the installed busbar-admin version'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
 sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call system "cargo", "install", *std_cargo_args'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
@@ -108,15 +118,29 @@ if [ "$archive_version" = "$mismatch_version" ]; then
   mismatch_version=0.0.0
 fi
 
-awk -v version="$archive_version" '
-  { print }
-  /^  sha256 / { print "  version \"" version "\"" }
-' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+source_version_fixture() {
+  ruby -rripper -e '
+    path, version = ARGV
+    source = File.read(path)
+    formula = Ripper.sexp(source)[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
+    commands = formula.dig(3, 1).select { |node| node[0] == :command }
+    versions = commands.select { |node| node.dig(1, 1) == "version" }.map { |node| node.dig(1, 2, 0) }
+    sha = commands.find { |node| node.dig(1, 1) == "sha256" }.dig(1, 2, 0)
+    source.each_line.with_index(1) do |line, number|
+      next if versions.include?(number)
+
+      print line
+      puts %(  version "#{version}") if number == sha
+    end
+  ' "$1" "$2"
+}
+
+# Exercise both fixture variants with an explicit version already present.
+source_version_fixture core-submission/busbar.rb "$archive_version" > "$tmp/source-explicit-version.rb"
+source_version_fixture "$tmp/source-explicit-version.rb" "$archive_version" > "$tmp/core-submission/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
-sed "s/^  version \".*\"$/  version \"$mismatch_version\"/" \
-  "$tmp/core-submission/busbar.rb" > "$tmp/source-mismatched-version.rb"
-mv "$tmp/source-mismatched-version.rb" "$tmp/core-submission/busbar.rb"
+source_version_fixture "$tmp/source-explicit-version.rb" "$mismatch_version" > "$tmp/core-submission/busbar.rb"
 reject "explicit version $mismatch_version does not match source archive version $archive_version"
 
 sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
