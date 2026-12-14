@@ -194,6 +194,11 @@ fn is_formula_class(code: &str) -> bool {
         .is_some_and(|(_, superclass)| matches!(superclass.trim(), "Formula" | "::Formula"))
 }
 
+/// Returns the explicit formula version, if one is declared.
+pub fn formula_version(source: &str) -> Result<Option<&str>> {
+    Ok(formula_version_span(source)?.map(|(start, end)| &source[start..end]))
+}
+
 fn newer_version_span(source: &str, version: &str) -> Result<Option<(usize, usize)>> {
     let span = formula_version_span(source)?
         .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
@@ -673,6 +678,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut local_scopes = vec![BTreeSet::new()];
     let mut lexical_blocks = Vec::new();
     let mut in_parameters = false;
+    let mut bare_parameters = false;
     let mut parameter_expected = false;
     let mut parameter_bracket_depth = 0usize;
     let mut parameter_brace_depth = 0usize;
@@ -708,7 +714,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
-        let continued_parameters = in_parameters;
+        let continued_parameters = in_parameters || bare_parameters;
         let def_header = (!continued_literal && !continued_parameters)
             .then_some(line)
             .map(str::trim_start)
@@ -719,6 +725,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             let method = method.trim();
             (!method.is_empty() && !method.contains(char::is_whitespace))
                 .then_some(line.len() - tail.len() - 1)
+        });
+        let bare_parameter_start = def_header.and_then(|header| {
+            let (_, tail) = header.trim_start().split_once(char::is_whitespace)?;
+            let tail = tail.trim_start();
+            formal_parameter(tail)?;
+            Some(line.len() - tail.len())
         });
         let mut method_locals = BTreeSet::new();
         let mut paren_depth = parameter_paren_depth;
@@ -788,6 +800,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 }
             } else {
                 resumed_at.get_or_insert(i);
+                if bare_parameter_start == Some(i) {
+                    bare_parameters = true;
+                    parameter_expected = true;
+                    parameter_brace_depth = brace_depth;
+                }
                 if parameter_expected && !byte.is_ascii_whitespace() && byte != b'#' {
                     let locals = if continued_parameters {
                         local_scopes.last_mut().unwrap()
@@ -814,11 +831,13 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             parameter_list_end = Some(i + 1);
                         }
                     }
-                    b'[' if in_parameters => parameter_bracket_depth += 1,
-                    b']' if in_parameters => {
+                    b'[' if in_parameters || bare_parameters => parameter_bracket_depth += 1,
+                    b']' if in_parameters || bare_parameters => {
                         parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
                     }
-                    b',' if in_parameters && paren_depth == 1 && parameter_bracket_depth == 0
+                    b',' if (in_parameters && paren_depth == 1
+                        || bare_parameters && paren_depth == 0)
+                        && parameter_bracket_depth == 0
                         && brace_depth == parameter_brace_depth =>
                     {
                         parameter_expected = true;
@@ -829,6 +848,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                                 line[i + 1..].split([';', '#']).next().unwrap_or("").trim(),
                             )) =>
                     {
+                        if bare_parameters && paren_depth == 0 && parameter_bracket_depth == 0
+                            && brace_depth == parameter_brace_depth
+                        {
+                            bare_parameters = false;
+                        }
                         separators.push(i);
                     }
                     b'=' if !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
@@ -944,7 +968,17 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             }
             i += 1;
         }
-        parameter_paren_depth = if in_parameters { paren_depth } else { 0 };
+        if bare_parameters && !parameter_expected && paren_depth == 0
+            && parameter_bracket_depth == 0 && brace_depth == parameter_brace_depth
+            && quote.is_none() && percent.is_none() && regex_class.is_none()
+        {
+            bare_parameters = false;
+        }
+        parameter_paren_depth = if in_parameters || bare_parameters {
+            paren_depth
+        } else {
+            0
+        };
         if !continued_literal || resumed_at.is_some_and(|offset| offset < end) {
             let declaration_line = if continued_literal { "" } else { line };
             let code = if continued_literal {
@@ -1025,7 +1059,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     if brace_depth != 0 {
         return Err("unclosed Ruby brace".to_string());
     }
-    if in_parameters {
+    if in_parameters || bare_parameters {
         return Err("unclosed Ruby method parameter list".to_string());
     }
     if !lexical_blocks.is_empty() {
@@ -1493,7 +1527,7 @@ fn extract_slots(
 /// Validates a formula's `url`/`sha256` architecture bindings without modifying it,
 /// returning the bound archive filenames in formula order.
 pub fn verify_formula(source: &str) -> Result<Vec<String>> {
-    let target_version = formula_version_span(source)?.map(|(s, e)| &source[s..e]);
+    let target_version = formula_version(source)?;
     if let Some(version) = target_version {
         version_tuple(version)?;
     }
@@ -1557,7 +1591,7 @@ fn update_with_temp(
     let target_version = match version_span {
         Some((_, new_ver)) => Some(new_ver),
         None => {
-            let stored = formula_version_span(&source)?.map(|(s, e)| &source[s..e]);
+            let stored = formula_version(&source)?;
             if let Some(stored) = stored {
                 version_tuple(stored)?;
             }
@@ -1643,7 +1677,7 @@ fn update_with_temp(
     }
     let mut out = out.into_bytes();
     out.extend_from_slice(trailing);
-    formula.replace_locked(&input, &out, temporary)
+    formula.replace_locked(&input, &bytes, &out, temporary)
 }
 
 /// Runs the tool for `args` (without the program name); Ok holds the text for stdout.
@@ -2981,6 +3015,8 @@ mod tests {
                 concat!(
                     "  def half(count)\n    count /2\n  end\n",
                     "  def ratio(total, units = [1, 2].size)\n    total /units\n    units /2\n  end\n",
+                    "  def bare_half count\n    count /2\n  end\n",
+                    "  def pair a, b\n    a /2\n    b /2\n  end\n",
                     "  on_linux do",
                 ),
             )
@@ -3006,6 +3042,9 @@ mod tests {
                 "    units = [\n      1, 2\n    ].size,\n",
                 "    groups = units /2\n  )\n    total /units\n    groups /2\n  end\n",
                 "  def half_again(\n    size\n  ) = size /2\n",
+                "  def bare_ratio total, # units per group\n",
+                "    units = [1, 2].size,\n",
+                "    groups = units /2\n    total /units\n    groups /2\n  end\n",
             );
             format!("{body}{methods}end\n")
         };
@@ -3027,6 +3066,7 @@ mod tests {
                 formula(version, shas).replace("  version ", &format!("  version{whitespace}"))
             };
             let original = with_spacing("1.5.5", &two('a', 'b'));
+            assert_eq!(formula_version(&original).unwrap(), Some("1.5.5"));
             assert!(is_newer(&original, "1.5.10").unwrap());
             let path = dir.write(&original);
             update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.10")).unwrap();
@@ -3170,6 +3210,41 @@ mod tests {
     }
 
     #[test]
+    fn atomic_update_preserves_concurrent_formula_changes() {
+        for swap_inode in [false, true] {
+            let dir = Dir::new("concurrent-edit");
+            let original = formula("1.0.0", &two('a', 'b'));
+            let path = dir.write(&original);
+            let handle = confine(&dir.0, &path).unwrap();
+            let lock = handle.lock().unwrap();
+            let input = handle.open_for_update(&lock).unwrap();
+            let snapshot = handle.read_bytes(&input, MAX_FORMULA_BYTES).unwrap();
+            let edited = formula("1.0.2", &two('e', 'f'));
+            let (current, reason) = if swap_inode {
+                let replacement = dir.write_named("replacement.rb", &original);
+                fs::rename(replacement, &path).unwrap();
+                (&original, "file identity differs")
+            } else {
+                fs::write(&path, &edited).unwrap();
+                (&edited, "file contents differ")
+            };
+            let before = fs::metadata(&path).unwrap();
+
+            let updated = formula("1.0.1", &two('c', 'd'));
+            let err = handle
+                .replace_locked(&input, &snapshot, updated.as_bytes(), None)
+                .unwrap_err();
+
+            assert!(err.contains("formula changed during update"), "{err}");
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), current.as_str());
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert!(dir.leftovers().is_empty());
+        }
+    }
+
+    #[test]
     fn atomic_update_preserves_existing_temp_file_on_collision() {
         let dir = Dir::new("collision");
         let original = formula("1.0.0", &two('a', 'b'));
@@ -3297,7 +3372,8 @@ mod tests {
             ),
         ] {
             let dir = Dir::new("locked");
-            let path = dir.write(&formula("1.5.5", &two('a', 'b')));
+            let original = formula("1.5.5", &two('a', 'b'));
+            let path = dir.write(&original);
             dir.write_named(
                 "SHA256SUMS",
                 &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')),
@@ -3320,6 +3396,7 @@ mod tests {
             handle
                 .replace_locked(
                     &handle.open().unwrap(),
+                    original.as_bytes(),
                     latest.as_bytes(),
                     None,
                 )

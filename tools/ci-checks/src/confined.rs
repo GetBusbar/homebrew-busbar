@@ -181,12 +181,15 @@ impl Confined {
 
     pub fn replace(&self, contents: &str) -> Result<()> {
         let lock = self.lock()?;
-        self.replace_locked(&self.open_for_update(&lock)?, contents.as_bytes(), None)
+        let input = self.open_for_update(&lock)?;
+        let original = self.read_bytes(&input, MAX_FORMULA_BYTES)?;
+        self.replace_locked(&input, &original, contents.as_bytes(), None)
     }
 
     pub(crate) fn replace_locked(
         &self,
         input: &File,
+        original: &[u8],
         contents: &[u8],
         temporary: Option<&CStr>,
     ) -> Result<()> {
@@ -197,7 +200,8 @@ impl Confined {
             ));
         }
         let io = |e| self.error(e);
-        let mode = input.metadata().map_err(io)?.permissions().mode() & 0o777;
+        let expected = input.metadata().map_err(io)?;
+        let mode = expected.permissions().mode() & 0o777;
         let mut name = temporary.map_or_else(Self::temporary_name, CStr::to_owned);
         let mut retries = 7;
         let mut out = loop {
@@ -220,6 +224,24 @@ impl Confined {
             out.flush().map_err(io)?;
             out.set_permissions(Permissions::from_mode(mode)).map_err(io)?;
             out.sync_all().map_err(io)?;
+            // Check for edits after staging. The directory lock serializes cooperating writers.
+            let conflict = |detail: &str| {
+                format!(
+                    "{}: formula changed during update ({detail})",
+                    self.path.display()
+                )
+            };
+            let current = self.open().map_err(|e| conflict(&e))?;
+            let metadata = current.metadata().map_err(|e| conflict(&e.to_string()))?;
+            if (metadata.dev(), metadata.ino()) != (expected.dev(), expected.ino()) {
+                return Err(conflict("file identity differs"));
+            }
+            let bytes = self
+                .read_bytes(&current, MAX_FORMULA_BYTES)
+                .map_err(|e| conflict(&e))?;
+            if bytes.as_slice() != original {
+                return Err(conflict("file contents differ"));
+            }
             // Both NUL-terminated names are relative to the same retained directory.
             if unsafe { renameat(dir, name.as_ptr(), dir, self.name.as_ptr()) } != 0 {
                 return Err(io(std::io::Error::last_os_error()));
