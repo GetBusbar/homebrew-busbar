@@ -6,6 +6,7 @@
 //! Each tests/golden/<commit>/ holds before.rb, after.rb and inputs.txt (first line the
 //! version, remaining lines `<sha256>  <archive>`).
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -201,6 +202,75 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         fs::write(work.join("before.rb"), &before).unwrap();
         assert_eq!(check(&work.join("before.rb")), "newer\n", "{}", name);
     }
+}
+
+#[test]
+fn formula_check_script_propagates_release_checksum_failures() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scratch = Scratch::new("formula-check-script");
+    let work = &scratch.0;
+    for directory in ["Formula", "core-submission"] {
+        fs::create_dir(work.join(directory)).unwrap();
+    }
+    for file in ["README.md", "core-submission/busbar.rb"] {
+        fs::copy(repo.join(file), work.join(file)).unwrap();
+    }
+
+    let mut check = Command::new("sh");
+    check
+        .arg(repo.join("scripts/ci/check_formulae.sh"))
+        .current_dir(work);
+    let binary_dir = Path::new(env!("CARGO_BIN_EXE_set-shas"))
+        .parent()
+        .unwrap();
+    let inherited_path = env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(binary_dir.to_path_buf()).chain(env::split_paths(&inherited_path));
+    check.env("PATH", env::join_paths(paths).unwrap());
+
+    for (binary, prefix) in [("busbar", "BUSBAR"), ("busbar-admin", "BUSBAR_ADMIN")] {
+        let file = format!("Formula/{binary}.rb");
+        fs::copy(repo.join(&file), work.join(&file)).unwrap();
+        let source = fs::read_to_string(work.join(&file)).unwrap();
+        let version = formula_version(&source).unwrap().unwrap();
+        let assets = verify_formula(&source).unwrap();
+        let digests: Vec<_> = source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+            .collect();
+        assert_eq!(digests.len(), assets.len());
+        let manifest: String = digests
+            .iter()
+            .zip(assets)
+            .map(|(digest, asset)| format!("{digest}  {asset}\n"))
+            .collect();
+        let manifest_file = format!("{binary}.sums");
+        fs::write(work.join(&manifest_file), manifest).unwrap();
+        check
+            .env(format!("{prefix}_SHA256SUMS"), manifest_file)
+            .env(format!("{prefix}_EXPECTED_VERSION"), version);
+    }
+
+    let output = check.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let manifest_file = work.join("busbar.sums");
+    let mut manifest = fs::read_to_string(&manifest_file).unwrap();
+    let replacement = if manifest.starts_with('a') { "b" } else { "a" };
+    manifest.replace_range(..1, replacement);
+    fs::write(manifest_file, manifest).unwrap();
+
+    let output = check.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("sha256 mismatch for archive"), "{stderr}");
+    assert!(
+        stderr.contains("Formula/busbar.rb: release checksum verification"),
+        "{stderr}"
+    );
 }
 
 #[test]

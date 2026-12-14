@@ -455,6 +455,7 @@ struct CodeLine<'a> {
     brace_depth: usize,
     events: Vec<BlockEvent>,
     inline_declaration: Option<&'static str>,
+    unsupported_dependency: bool,
     version_call: bool,
     sha_call: bool,
 }
@@ -783,7 +784,7 @@ fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     }) {
         return Some("url");
     }
-    if arch_dependency_arguments(code).is_some() || depends_on_os(code).is_some() {
+    if dependency_tail(code).is_some() {
         return Some("platform dependency");
     }
     None
@@ -904,6 +905,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         });
         let mut method_locals = BTreeSet::new();
         let mut paren_depth = parameter_paren_depth;
+        let dependency = !continued_literal && dependency_tail(line.trim_start()).is_some();
+        let mut dependency_brackets = 0usize;
+        let mut dependency_splat = false;
         let mut separators = Vec::new();
         let mut block_keywords = Vec::new();
         let mut has_expression_opener = false;
@@ -1067,6 +1071,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     b']' if in_parameters || bare_parameters => {
                         parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
                     }
+                    b'[' if dependency => dependency_brackets += 1,
+                    b']' if dependency => {
+                        dependency_brackets = dependency_brackets.saturating_sub(1);
+                    }
+                    b'*' if dependency => dependency_splat = true,
                     b',' if (in_parameters && paren_depth == 1
                         || bare_parameters && paren_depth == 0)
                         && parameter_bracket_depth == 0
@@ -1133,8 +1142,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         regex_class = Some(false);
                     }
-                    b'%' if i == 0 || bytes[i - 1].is_ascii_whitespace()
-                        || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]) =>
+                    b'%' if (i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]))
+                        && character_end != Some(line[..i].trim_end().len())
+                        && !operand_before_operator(line[..i].trim_end(), is_local) =>
                     {
                         if let Some((literal, consumed)) = percent_opener(&bytes[i..], &line[..i]) {
                             percent = Some(literal);
@@ -1293,6 +1304,19 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 brace_depth: line_brace_depth,
                 events,
                 inline_declaration,
+                unsupported_dependency: dependency && (
+                    dependency_splat
+                    || paren_depth > parameter_paren_depth
+                    || brace_depth > line_brace_depth
+                    || dependency_brackets > 0
+                    || quote.is_some()
+                    || percent.is_some()
+                    || regex_class.is_some()
+                    || !heredocs.is_empty()
+                    || dependency_tail(code).is_some_and(|tail| {
+                        tail.is_empty() || tail.ends_with([',', '\\']) || tail.ends_with("=>")
+                    })
+                ),
                 version_call,
                 sha_call,
             });
@@ -1493,7 +1517,8 @@ fn block_events(
 fn dependency_tail(code: &str) -> Option<&str> {
     let code = code.strip_prefix("self.").unwrap_or(code);
     let tail = code.strip_prefix("depends_on")?;
-    tail.starts_with([' ', '\t', '(']).then(|| tail.trim_start())
+    (tail.is_empty() || tail.starts_with([' ', '\t', '(', '#', '\\']))
+        .then(|| tail.trim_start())
 }
 
 fn depends_on_os(code: &str) -> Option<Result<TargetOs>> {
@@ -1723,11 +1748,15 @@ fn extract_slots(
         events,
         version_call,
         inline_declaration,
+        unsupported_dependency,
         sha_call,
         ..
     } in ruby_lines(source)?.0
     {
         let modeled = scopes[scope].2 && brace_depth == 0;
+        if unsupported_dependency {
+            return Err("multiline or splatted depends_on arguments are unsupported".to_string());
+        }
         if bind_release_urls && modeled && formula_scope == Some(scope) {
             version_seen |= version_call && version_value(code).is_some();
             if let Some(value) = code
@@ -2131,7 +2160,7 @@ fn update_with_temp(
         check_checksum_version(target_version, expected_version, "checksum-only updates")?;
     }
 
-    let slots = extract_slots(&source, target_version, version_span.is_some())?;
+    let slots = extract_slots(&source, target_version, target_version.is_some())?;
 
     let resolved = resolve_checksums(&slots, checksums, map)?;
 
@@ -3037,7 +3066,7 @@ mod tests {
         ] {
             let dir = Dir::new("malformed");
             let source = format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n{}\n    end\n  end\nend\n",
+                "class Tap < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n{}\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('a'),
                 LINUX_INTEL,
@@ -3058,7 +3087,7 @@ mod tests {
     fn other_identifiers_starting_with_sha256_are_ignored() {
         let dir = Dir::new("ident");
         let source = format!(
-            "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+            "class Example < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
             MAC_ARM,
             hex('a')
         );
@@ -3069,7 +3098,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                "class Example < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                "class Example < Formula\n  version \"1.0.0\"\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
                 MAC_ARM,
                 hex('b')
             )
@@ -3513,6 +3542,12 @@ mod tests {
         );
         assert!(is_newer(&source, "1.5.6").unwrap());
         assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
+    }
+
+    #[test]
+    fn ruby_modulo_with_unary_complement_is_not_a_percent_literal() {
+        let (lines, _) = ruby_lines("total = 5; total %~2\n").unwrap();
+        assert_eq!(lines[0].code, "total = 5; total %~2");
     }
 
     #[test]
@@ -4322,7 +4357,34 @@ mod tests {
     }
 
     #[test]
-    fn check_shas_rejects_release_base_for_a_different_version() {
+    fn rejects_multiline_and_splatted_dependencies() {
+        let original = formula("1.5.5", &two('a', 'b'));
+        for dependency in [
+            "depends_on(**{\n        arch: :arm64\n      })",
+            "depends_on(\n        :macos\n      )",
+            "depends_on {\n        arch: :arm64\n      }",
+            "depends_on [\n        :macos\n      ]",
+            "depends_on \"example\",\n        arch: :arm64",
+            "depends_on :arch =>\n        :arm64",
+            concat!("depends_on \\", "\n        :macos"),
+            "depends_on\n        .something",
+            "depends_on(*[:macos])",
+            "depends_on(**{arch: :arm64})",
+        ] {
+            let source = original.replace(
+                "    on_intel do\n",
+                &format!("    on_intel do\n      {dependency}\n"),
+            );
+            assert_eq!(
+                verify_formula(&source).unwrap_err(),
+                "multiline or splatted depends_on arguments are unsupported",
+                "{dependency}"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_verification_and_updates_reject_stale_release_base() {
         let dir = Dir::new("check-shas-stale-base");
         let original = formula("1.5.5", &two('a', 'b')).replace("/v#{version}", "/v1.5.4");
         let path = dir.write(&original);
@@ -4335,6 +4397,19 @@ mod tests {
             &pair(LINUX_INTEL, 'b'),
         ]);
 
+        assert!(matches!(
+            run_in(&dir.0, &arguments),
+            Err(Failure::Error(message)) if message.contains("requires BASE to use #{version}")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let arguments = args(&[
+            "busbar.rb",
+            "--expected-version",
+            "1.5.5",
+            &pair(MAC_ARM, 'c'),
+            &pair(LINUX_INTEL, 'd'),
+        ]);
         assert!(matches!(
             run_in(&dir.0, &arguments),
             Err(Failure::Error(message)) if message.contains("requires BASE to use #{version}")

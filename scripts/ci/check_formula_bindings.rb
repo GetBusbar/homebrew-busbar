@@ -17,23 +17,42 @@ def command(node, name)
 end
 
 def dependency_args(node)
-  if node[0] == :method_add_arg
-    node.dig(2, 1, 1)
-  elsif node[0] == :command_call
-    node.dig(4, 1)
-  else
-    command(node, "depends_on")
+  arguments = case node[0]
+              when :method_add_arg then node.dig(2, 1)
+              when :command_call then node[4]
+              when :command then node[2]
+              end
+  unless arguments && arguments[0] == :args_add_block && arguments[2] == false &&
+         arguments[1].is_a?(Array) && arguments[1].first.is_a?(Array)
+    raise "unsupported depends_on arguments"
+  end
+  arguments[1]
+end
+
+def literal_dependency_value?(node)
+  return false unless node.is_a?(Array)
+
+  case node[0]
+  when :symbol_literal, :@int, :@float then true
+  when :string_literal, :dyna_symbol
+    node[1].drop(1).all? { |part| part[0] == :@tstring_content }
+  when :var_ref
+    node.dig(1, 0) == :@kw && %w[true false nil].include?(node.dig(1, 1))
+  when :array
+    (node[1] || []).all? { |value| literal_dependency_value?(value) }
+  else false
   end
 end
 
 def dependency(node)
   args = dependency_args(node)
-  return unless args.is_a?(Array)
 
   keys = {}
   requirements = []
   args.each do |arg|
-    if arg.is_a?(Array)
+    unless arg.is_a?(Array) && %i[bare_assoc_hash hash].include?(arg[0])
+      raise "unsupported depends_on arguments" unless literal_dependency_value?(arg)
+
       os = case arg[0]
            when :symbol_literal then arg.dig(1, 1, 1)
            when :dyna_symbol
@@ -41,14 +60,17 @@ def dependency(node)
              parts.first[1] if parts.size == 1 && parts.first[0] == :@tstring_content
            end
       requirements << [os.to_sym, nil] if %w[macos linux].include?(os)
+      next
     end
-    next unless arg.is_a?(Array) && %i[bare_assoc_hash hash].include?(arg[0])
 
     entries = arg[0] == :hash ? arg.dig(1, 1) : arg[1]
     (entries || []).each do |assoc|
-      next unless assoc[0] == :assoc_new
+      raise "unsupported depends_on arguments" unless assoc[0] == :assoc_new
 
       key = assoc[1]
+      unless key[0] == :@label || literal_dependency_value?(key)
+        raise "unsupported depends_on keyword key"
+      end
       name = case key[0]
              when :@label then key[1].delete_suffix(":")
              when :symbol_literal then key.dig(1, 1, 1)
@@ -60,6 +82,9 @@ def dependency(node)
 
                parts[0][1]
              end
+      if name != "arch" && !literal_dependency_value?(assoc[2])
+        raise "unsupported depends_on arguments"
+      end
       next unless name
 
       raise "duplicate depends_on keyword #{name}:" if keys.key?(name)
@@ -210,18 +235,20 @@ def declarations(node, name)
             when :command
               node.dig(1, 1) == name
             when :fcall, :vcall
-              %w[url sha256].include?(name) && node.dig(1, 1) == name
+              (%w[url sha256].include?(name) || (name == "depends_on" && node[0] == :vcall)) && node.dig(1, 1) == name
             when :command_call, :call
-              (node[0] == :command_call || %w[url sha256].include?(name)) && node.dig(3, 1) == name &&
+              (node[0] == :command_call || %w[url sha256 depends_on].include?(name)) && node.dig(3, 1) == name &&
                 (name == "sha256" || self_reference?(node[1]))
             when :method_add_arg
               receiver = node[1]
-              %w[version depends_on head mirror].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
+              %w[version depends_on head mirror].include?(name) && node.dig(2, 0) == :arg_paren &&
+                (name == "depends_on" || node.dig(2, 1)) &&
                 ((receiver[0] == :fcall && receiver.dig(1, 1) == name) ||
                  (receiver[0] == :call && receiver.dig(3, 1) == name && self_reference?(receiver[1])))
             end
   found = matched ? [node] : []
-  found.concat(node.flat_map { |child| declarations(child, name) })
+  children = matched && name == "depends_on" && node[0] == :method_add_arg ? node.drop(2) : node
+  found.concat(children.flat_map { |child| declarations(child, name) })
 end
 
 def self_reference?(node)
@@ -352,7 +379,15 @@ def install_body(statements)
     raise "def install must accept a zero-argument call"
   end
 
-  methods.first.dig(3, 1)
+  checked_body(methods.first[3], "def install")
+end
+
+def checked_body(body, label)
+  if body[2] || body[3] || body[4]
+    raise "#{label} must not use rescue, else, or ensure clauses"
+  end
+
+  body[1]
 end
 
 def verify_install(statements, binary)
@@ -467,7 +502,8 @@ def test_blocks(statements)
 end
 
 def test_body(test)
-  test.dig(2, 0) == :do_block ? test.dig(2, 2, 1) : test.dig(2, 2)
+  body = test.dig(2, 2)
+  test.dig(2, 0) == :do_block ? checked_body(body, "test block") : body
 end
 
 def version_shell_output(binary)
