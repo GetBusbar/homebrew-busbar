@@ -49,6 +49,19 @@ reject timeout <<'YAML'
 job:
   timeout: 2h
 YAML
+reject 'multiline timeout scalars are not allowed' <<'YAML'
+job:
+  timeout: 3h
+    10m
+YAML
+reject 'multiline timeout scalars are not allowed' <<'YAML'
+default:
+  timeout:
+    3h
+    10m
+job:
+  script: echo ok
+YAML
 reject 'job job requires an explicit or inherited timeout' <<'YAML'
 .template:
   inherit: {default: false}

@@ -150,6 +150,30 @@ sed 's@/GetBusbar/busbar-cli-admin/releases/@/GetBusbar/busbar/releases/@' Formu
 reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
+awk '{ print } /^  BASE =/ { print "  BASE += \"/assets\"" }' \
+  Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
+
+for write in 'BASE += "/assets"' 'BASE ||= "/assets"' 'BASE &&= "/assets"' \
+  'BASE, other = "/assets", nil' 'self.const_set(:BASE, "/assets")' '::BASE = "/assets"'; do
+  BASE_WRITE="$write" awk '{ print } /^    on_arm do$/ && !seen++ {
+    print "      nil; " ENVIRON["BASE_WRITE"]
+  }' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+  reject 'BASE must have a single assignment'
+done
+
+awk '
+  /^  on_macos do$/ { macos = 1 }
+  macos && /^    end$/ { print "    ensure\n      raise \"boom\""; macos = 0 }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'platform block must not use rescue, else, or ensure clauses'
+
+awk '{ print } /^class Busbar </ { print "  depends_on :\"linu\\x78\"" }' \
+  Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'unsupported depends_on arguments'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
 awk '
   /^  BASE =/ { base = $0; next }
   /^  def install/ { print base }

@@ -52,7 +52,7 @@ $normalized
 EOF
   )
   [ -z "$duplicates" ] || err "$f: duplicate sha256"
-  b_all=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=')
+  b_all=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*([+*/%&|^-]|\*\*|<<|>>|\|\||&&)?=([^=~>]|$)')
   b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
   [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} line"
   valid_urls=$(count_formula_lines '^[[:space:]]*url "#{BASE}/[^"]*"$')

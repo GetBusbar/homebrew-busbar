@@ -11,8 +11,10 @@ function fail(message) {
     print FILENAME ":" FNR ": " message
     failed = 1
 }
-function timeout(value,    hours) {
+function timeout(value, indent,    first,hours) {
     if (reject_multiline_quote(value)) return
+    first = substr(value,1,1)
+    if (indent >= 0 && first != sq && first != dq) timeout_scalar_indent = indent
     value = scalar(value)
     hours = value
     sub(/[[:space:]]*(hours?|h)$/, "", hours)
@@ -197,7 +199,7 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
     if (policy && key == "timeout") {
         if (parent == "job") job_timeout[job] = 1
         if (value == "" && !in_flow) timeout_indent = indent
-        else timeout(value)
+        else timeout(value, in_flow ? -1 : indent)
     } else if (policy && key == "tags") {
         if (substr(value,1,1) == "[") {
             flow_list(substr(value,2), "tags")
@@ -368,7 +370,7 @@ function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
 BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
-    tag_indent = timeout_indent = block_indent = variables_indent = -1
+    tag_indent = timeout_indent = timeout_scalar_indent = block_indent = variables_indent = -1
     inherit_list_indent = extends_indent = extends_scalar_indent = -1
     block_depth = 0
     block_role[0] = "root"
@@ -386,6 +388,10 @@ BEGIN {
     indent = RLENGTH
     s = trim(uncomment($0))
     if (s == "") next
+    if (timeout_scalar_indent >= 0) {
+        if (indent > timeout_scalar_indent) fail("multiline timeout scalars are not allowed")
+        timeout_scalar_indent = -1
+    }
     if (extends_scalar_indent >= 0) {
         if (indent > extends_scalar_indent) fail("multiline extends scalars are not allowed")
         extends_scalar_indent = -1
@@ -434,7 +440,7 @@ BEGIN {
         if (indent > timeout_indent) {
             value = properties(s)
             if (tagged) fail("explicit YAML tags are not allowed on timeout")
-            else timeout(value)
+            else timeout(value, timeout_indent)
             timeout_indent = -1
             next
         }
