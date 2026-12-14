@@ -2,7 +2,8 @@
 __pycache__/
 Formula/.*.tmp
 Formula/.*.set-shas.lock
-Formula/.set-shas.lock
+**/.set-shas.lock
+**/.set-shas-*.tmp
 Formula/.set-shas-*.lock
 
 /tools/ci-checks/target

@@ -27,6 +27,21 @@ sed 's@/GetBusbar/busbar-cli-admin/releases/@/GetBusbar/busbar/releases/@' Formu
 reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
+awk '
+  /^  BASE =/ { base = $0; next }
+  /^  def install/ { print base }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'BASE must be assigned directly in the formula class body after version and before the first platform block or url'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+awk '
+  { print }
+  /^  on_linux do/ { print "    version \"0.2.3\"" }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'nested version declaration in the formula class body'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
 sed 's/^  desc \(.*\)$/  desc(\1/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'Ruby syntax error'
 
@@ -69,6 +84,9 @@ cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call system "cargo", "install", *std_cargo_args'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
+sed '/^  url /d; /^  sha256 /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'expected one class-level stable url followed by a literal sha256'
+cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \
   Formula/busbar.rb > "$tmp/Formula/busbar.rb"
@@ -87,9 +105,15 @@ awk '
 reject 'duplicate archive URL'
 
 sed '/^  version /d' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
-reject 'expected exactly one version line, got 0'
+reject 'expected exactly one version declaration, got 0'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
+awk '
+  /^  def install/ {
+    print "  def caveats\n    <<~EOS\n  version \"9.9.9\"\n    EOS\n  end"
+  }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 awk '
   /depends_on arch:/ { constraint = $0; next }
   { print }

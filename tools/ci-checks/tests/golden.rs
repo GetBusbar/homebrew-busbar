@@ -61,6 +61,7 @@ fn set_shas_reports_exact_exit_codes_and_output() {
     };
     let success = run(&["formula.rb", "--check-version", "1.5.6"]);
     let usage = run(&[]);
+    let missing_value = run(&["formula.rb", "--check-version", "--version"]);
     let failure = run(&["no-version.rb", "--check-version", "1.5.6"]);
 
     assert_eq!(success.status.code(), Some(0));
@@ -68,6 +69,11 @@ fn set_shas_reports_exact_exit_codes_and_output() {
     assert!(success.stderr.is_empty());
 
     assert_eq!(usage.status.code(), Some(2));
+    assert_eq!(missing_value.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_value.stderr)
+            .contains("--check-version expects one argument")
+    );
     assert!(usage.stdout.is_empty());
     assert_eq!(
         usage.stderr,

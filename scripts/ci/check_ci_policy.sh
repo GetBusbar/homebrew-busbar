@@ -20,6 +20,8 @@ function timeout(value,    hours) {
         fail("timeout must be written in hours and be at least 3h")
 }
 function tag(value) {
+    if (index(value, "$") && value !~ /^[A-Za-z0-9_-]+\$\{BUSBAR_POOL_SUFFIX\}$/)
+        fail("unsupported variable in runner tag: " value)
     if (value ~ /^(native|nix|linux|x86)$/)
         fail("unprotected runner class: " value)
 }

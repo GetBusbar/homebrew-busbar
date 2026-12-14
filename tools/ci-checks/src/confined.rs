@@ -1,3 +1,9 @@
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+compile_error!("unsupported target");
+
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
@@ -28,6 +34,8 @@ const O_NOFOLLOW: c_int = 0x0100;
 #[cfg(target_os = "macos")]
 const O_DIRECTORY: c_int = 0x100000;
 #[cfg(target_os = "macos")]
+const ANCESTOR_OPEN: c_int = 0x4000_0000 | O_DIRECTORY; // O_SEARCH
+#[cfg(target_os = "macos")]
 const O_CLOEXEC: c_int = 0x1000000;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: c_int = 0x0004;
@@ -40,6 +48,8 @@ const O_EXCL: c_int = 0x80;
 const O_CLOEXEC: c_int = 0x80000;
 #[cfg(target_os = "linux")]
 const O_NONBLOCK: c_int = 0x800;
+#[cfg(target_os = "linux")]
+const ANCESTOR_OPEN: c_int = 0x0020_0000 | O_DIRECTORY; // O_PATH | O_DIRECTORY
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_NOFOLLOW: c_int = 0x8000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -134,7 +144,7 @@ impl Confined {
         Ok(bytes)
     }
 
-    pub(crate) fn temporary_name() -> CString {
+    fn temporary_name() -> CString {
         CString::new(format!(
             ".set-shas-{}-{}.tmp",
             std::process::id(),
@@ -161,14 +171,14 @@ impl Confined {
 
     pub fn replace(&self, contents: &str) -> Result<()> {
         let _lock = self.lock()?;
-        self.replace_locked(&self.open()?, contents.as_bytes(), &Self::temporary_name())
+        self.replace_locked(&self.open()?, contents.as_bytes(), None)
     }
 
     pub(crate) fn replace_locked(
         &self,
         input: &File,
         contents: &[u8],
-        temporary: &CStr,
+        temporary: Option<&CStr>,
     ) -> Result<()> {
         if contents.len() as u64 > MAX_FORMULA_BYTES {
             return Err(format!(
@@ -178,8 +188,22 @@ impl Confined {
         }
         let io = |e| self.error(e);
         let mode = input.metadata().map_err(io)?.permissions().mode() & 0o777;
-        // A failed exclusive create leaves the pre-existing file alone.
-        let mut out = open_at(&self.parent, temporary, O_WRONLY | O_CREAT | O_EXCL).map_err(io)?;
+        let mut name = temporary.map_or_else(Self::temporary_name, CStr::to_owned);
+        let mut retries = 7;
+        let mut out = loop {
+            match open_at(&self.parent, &name, O_WRONLY | O_CREAT | O_EXCL) {
+                Ok(file) => break file,
+                Err(e)
+                    if temporary.is_none()
+                        && retries > 0
+                        && e.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    retries -= 1;
+                    name = Self::temporary_name();
+                }
+                Err(e) => return Err(io(e)),
+            }
+        };
         let dir = self.parent.as_raw_fd();
         let result = (|| {
             out.write_all(contents).map_err(io)?;
@@ -187,14 +211,14 @@ impl Confined {
             out.set_permissions(Permissions::from_mode(mode)).map_err(io)?;
             out.sync_all().map_err(io)?;
             // Both NUL-terminated names are relative to the same retained directory.
-            if unsafe { renameat(dir, temporary.as_ptr(), dir, self.name.as_ptr()) } != 0 {
+            if unsafe { renameat(dir, name.as_ptr(), dir, self.name.as_ptr()) } != 0 {
                 return Err(io(std::io::Error::last_os_error()));
             }
             Ok(())
         })();
         if result.is_err() {
             // This invocation created the temporary file.
-            unsafe { unlinkat(dir, temporary.as_ptr(), 0) };
+            unsafe { unlinkat(dir, name.as_ptr(), 0) };
         } else {
             // The rename already succeeded, so a directory sync failure cannot roll it back.
             let _ = self.parent.sync_all();
@@ -224,10 +248,16 @@ pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
         .ok_or_else(|| format!("{}: expected a regular file path", path.display()))?;
     let name = component_name(name).map_err(io)?;
     let mut parent = File::open("/").map_err(io)?;
-    for component in full.parent().expect("path is absolute").components() {
+    let mut components = full.parent().expect("path is absolute").components().peekable();
+    while let Some(component) = components.next() {
         if let Component::Normal(name) = component {
             let name = component_name(name).map_err(io)?;
-            parent = open_at(&parent, &name, O_RDONLY | O_DIRECTORY).map_err(io)?;
+            let flags = if components.peek().is_some() {
+                ANCESTOR_OPEN
+            } else {
+                O_RDONLY | O_DIRECTORY
+            };
+            parent = open_at(&parent, &name, flags).map_err(io)?;
         }
     }
     let confined = Confined { path: full, parent, name };

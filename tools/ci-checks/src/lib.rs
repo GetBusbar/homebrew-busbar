@@ -134,13 +134,17 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
         line,
         brace_depth,
         events,
+        version_call,
         ..
     } in ruby_lines(source)?.0
     {
-        if formula_body == Some((depth, brace_depth)) {
-            if let Some((from, to)) = version_value(line) {
-                spans.push((start + from, start + to));
+        if version_call && formula_body.is_some() {
+            if formula_body != Some((depth, brace_depth)) {
+                return Err("nested version declaration in the formula class body".to_string());
             }
+            let (from, to) = version_value(line)
+                .ok_or_else(|| "expected a standalone literal formula version".to_string())?;
+            spans.push((start + from, start + to));
         }
         for event in events {
             match event {
@@ -420,6 +424,7 @@ struct CodeLine<'a> {
     brace_depth: usize,
     events: Vec<BlockEvent>,
     inline_declaration: Option<&'static str>,
+    version_call: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -437,7 +442,7 @@ enum BlockEvent {
 
 #[derive(Clone, Copy)]
 enum BlockKeyword {
-    Expression,
+    Expression { loop_header: bool },
     Do,
     End,
 }
@@ -580,6 +585,17 @@ fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     depends_on_arch(code).map(|_| "architecture dependency")
 }
 
+fn version_declaration(code: &str) -> bool {
+    code.strip_prefix("version").is_some_and(|rest| {
+        let argument = rest.trim_start();
+        if let Some(argument) = argument.strip_prefix('(') {
+            !argument.trim_start().starts_with(')')
+        } else {
+            argument.starts_with(['"', '\'']) || argument.starts_with("\\")
+        }
+    })
+}
+
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
 // Carry literal state across lines so their contents cannot supply declarations.
 fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
@@ -632,6 +648,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut endless_body_start = None;
         let mut resumed_at = None;
         let mut inline_declaration = None;
+        let mut version_call = false;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
         while i < bytes.len() {
@@ -737,8 +754,23 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         inline_declaration = inline_formula_declaration(&line[i..]);
                     }
-                    b'i' | b'u' | b'c' | b'b' if expression_opener(&line[..i], &line[i..]) => {
-                        block_keywords.push((i, BlockKeyword::Expression));
+                    b'v' if (i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        || b";{([=,".contains(&bytes[i - 1])
+                        || line[..i].ends_with("self."))
+                        && version_declaration(&line[i..]) =>
+                    {
+                        version_call = true;
+                    }
+                    b'i' | b'u' | b'c' | b'b' | b'w'
+                        if expression_opener(&line[..i], &line[i..]) =>
+                    {
+                        let first = line[i..].split([' ', '\t', '(']).next().unwrap_or("");
+                        block_keywords.push((
+                            i,
+                            BlockKeyword::Expression {
+                                loop_header: matches!(first, "while" | "until"),
+                            },
+                        ));
                         has_expression_opener = true;
                     }
                     b'e' if (i == 0
@@ -798,6 +830,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 brace_depth: line_brace_depth,
                 events,
                 inline_declaration,
+                version_call,
             });
         }
     }
@@ -851,7 +884,7 @@ fn expression_opener(before: &str, rest: &str) -> bool {
         })
     };
     (expects_expression
-        && ["if", "unless", "case", "begin"]
+        && ["if", "unless", "case", "begin", "while", "until"]
             .into_iter()
             .any(starts_with_keyword))
         || (before
@@ -918,8 +951,11 @@ fn block_events(
                 continue;
             }
             match keyword {
-                BlockKeyword::Expression if offset > statement_start => {
-                    events.push(BlockEvent::Open(BlockKind::Other))
+                BlockKeyword::Expression { loop_header: expression_loop }
+                    if offset > statement_start =>
+                {
+                    events.push(BlockEvent::Open(BlockKind::Other));
+                    loop_header |= expression_loop;
                 }
                 BlockKeyword::Do if loop_header => loop_header = false,
                 // A declaration such as `def end` uses the keyword as its name.
@@ -1212,7 +1248,13 @@ fn update_with_temp(
 
     let target_version = match version_span {
         Some((_, new_ver)) => Some(new_ver),
-        None => formula_version_span(&source)?.map(|(s, e)| &source[s..e]),
+        None => {
+            let stored = formula_version_span(&source)?.map(|(s, e)| &source[s..e]);
+            if let Some(stored) = stored {
+                version_tuple(stored)?;
+            }
+            stored
+        }
     };
     if let Some(expected) = expected_version {
         version_tuple(expected)?;
@@ -1291,14 +1333,6 @@ fn update_with_temp(
         }
         out.push_str(line);
     }
-    let generated;
-    let temporary = match temporary {
-        Some(name) => name,
-        None => {
-            generated = Confined::temporary_name();
-            &generated
-        }
-    };
     let mut out = out.into_bytes();
     out.extend_from_slice(trailing);
     formula.replace_locked(&input, &out, temporary)
@@ -1361,7 +1395,7 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             let value = fields
                 .next()
                 .map(OsStr::from_bytes)
-                .or_else(|| iter.next())
+                .or_else(|| iter.next().filter(|arg| !arg.as_bytes().starts_with(b"--")))
                 .ok_or_else(|| Failure::Usage(format!("{name} expects one argument")))?;
             match name.as_str() {
                 "--version" => version = Some(text_arg(value, &name)?),
@@ -1556,6 +1590,26 @@ mod tests {
             let source = formula(&bad, &two('a', 'b'));
             assert!(verify_formula(&source).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn checksum_only_updates_validate_an_explicit_version() {
+        let dir = Dir::new("checksum-only-version");
+        let original = formula("01.5.5", &two('a', 'b'));
+        let path = dir.write(&original);
+        assert_eq!(
+            update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+            version_tuple("01.5.5").unwrap_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let versionless = original.replace("  version \"01.5.5\"\n", "");
+        dir.write(&versionless);
+        update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            formula("1.5.5", &two('c', 'd')).replace("  version \"1.5.5\"\n", "")
+        );
     }
 
     #[test]
@@ -2256,22 +2310,22 @@ mod tests {
         let dir = Dir::new("nested-version");
         let insert = |source: String| {
             let nested = r#"  resource "example" do
-    version "9.9.9"
+    version.to_s
   end
   def caveats
-    version "9.9.9"
+    version.to_s
   end
   test do
-    version "9.9.9"
+    version.head?
   end
   livecheck do
-    version "9.9.9"
+    version.to_s
   end
   service do
-    version "9.9.9"
+    version.to_s
   end
   resource("other") {
-    version "9.9.9"
+    version.to_s
   }
 "#;
             let source = source.replace("  on_linux do", &format!("{nested}  on_linux do"));
@@ -2301,6 +2355,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_nested_formula_version_declarations() {
+        let source = formula("1.5.5", &two('a', 'b'));
+        for nested in [
+            source.replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
+            source.replace("  on_linux do", "  on_linux do; version(\"0.2.3\")"),
+            source.replace(
+                "  version \"1.5.5\"",
+                "  if true; if true\n  end\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+            ),
+            source.replace(
+                "  version \"1.5.5\"",
+                "  label = if cond\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+            ),
+        ] {
+            assert_eq!(
+                is_newer(&nested, "1.5.6").unwrap_err(),
+                verify_formula(&nested).unwrap_err()
+            );
+        }
+    }
+
+    #[test]
     fn self_contained_ruby_blocks_before_the_version_preserve_formula_depth() {
         let source = formula("1.5.5", &two('a', 'b'));
         for statement in [
@@ -2317,9 +2393,9 @@ mod tests {
             "while false; true; end",
             "until true; true; end",
             "for x in []; true; end",
-            "def helper(x = 1)\n    version \"9.9.9\"\n  end",
-            "def helper; if true; true; end\n    version \"9.9.9\"\n  end",
-            "if true; if true\n  end\n    version \"9.9.9\"\n  end",
+            "def helper(x = 1)\n    version.to_s\n  end",
+            "def helper; if true; true; end\n    version.head?\n  end",
+            "if true; if true\n  end\n    true\n  end",
             "[1].each do end",
         ] {
             let with_statement = source.replace(
@@ -2336,7 +2412,6 @@ mod tests {
         let source = formula("1.5.5", &two('a', 'b'));
         for statement in [
             "label = if cond\n    \"a\"\n  end",
-            "label = if cond\n    version \"9.9.9\"\n  end",
             "label = \"a\" if cond",
             "label ||= unless cond\n    \"a\"\n  end",
             "label = case value\n  when 1 then \"a\"\n  end",
@@ -2347,6 +2422,8 @@ mod tests {
             "label = if cond; \"a\"; end",
             "label = pick(if cond; \"a\"; end)",
             "label = [if cond\n    \"a\"\n  end]",
+            "result = while false\n  \"x\"\nend",
+            "result = until true do\n  \"x\"\nend",
             "def helper\n    return if cond\n  end",
             "def helper\n    return (if cond\n      \"a\"\n    end)\n  end",
         ] {
@@ -2597,7 +2674,7 @@ mod tests {
                 .replace_locked(
                     &handle.open().unwrap(),
                     latest.as_bytes(),
-                    &Confined::temporary_name(),
+                    None,
                 )
                 .unwrap();
             drop(lock);
