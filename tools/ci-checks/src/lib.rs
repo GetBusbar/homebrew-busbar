@@ -2373,22 +2373,38 @@ mod tests {
     #[test]
     fn rejects_nested_formula_version_declarations() {
         let source = formula("1.5.5", &two('a', 'b'));
-        for nested in [
-            source.replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
-            source.replace("  on_linux do", "  on_linux do; version(\"0.2.3\")"),
-            source
-                .replace("  version \"1.5.5\"\n", "")
-                .replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
-            source.replace(
-                "  version \"1.5.5\"",
-                "  if true; if true\n  end\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+        let nested_msg = "nested version declaration in the formula class body";
+        let standalone_msg = "expected a standalone literal formula version";
+        for (nested, message) in [
+            (
+                source.replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
+                nested_msg,
             ),
-            source.replace(
-                "  version \"1.5.5\"",
-                "  label = if cond\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+            (
+                source.replace("  on_linux do", "  on_linux do; version(\"0.2.3\")"),
+                standalone_msg,
+            ),
+            (
+                source
+                    .replace("  version \"1.5.5\"\n", "")
+                    .replace("  on_linux do", "  on_linux do\n    version \"0.2.3\""),
+                nested_msg,
+            ),
+            (
+                source.replace(
+                    "  version \"1.5.5\"",
+                    "  if true; if true\n  end\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+                ),
+                nested_msg,
+            ),
+            (
+                source.replace(
+                    "  version \"1.5.5\"",
+                    "  label = if cond\n    version \"9.9.9\"\n  end\n  version \"1.5.5\"",
+                ),
+                nested_msg,
             ),
         ] {
-            let message = "nested version declaration in the formula class body";
             assert_eq!(is_newer(&nested, "1.5.6").unwrap_err(), message);
             assert_eq!(verify_formula(&nested).unwrap_err(), message);
         }
