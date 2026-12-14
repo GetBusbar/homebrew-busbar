@@ -106,11 +106,19 @@ awk '
 ' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
+sed 's/^  version "1\.5\.5"$/  version "9.9.9"/' \
+  "$tmp/core-submission/busbar.rb" > "$tmp/source-mismatched-version.rb"
+mv "$tmp/source-mismatched-version.rb" "$tmp/core-submission/busbar.rb"
+reject 'explicit version 9.9.9 does not match source archive version 1.5.5'
+
 sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'source formula test block must call version.head?'
 sed '/^    assert_match /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")'
+sed 's@assert_match expected,@assert_match //,@' \
+  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'with an anchored version regex'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 
 awk '/^  on_linux do/ { skip = 1 } !skip { print } skip && /^  end$/ { skip = 0 }' \
