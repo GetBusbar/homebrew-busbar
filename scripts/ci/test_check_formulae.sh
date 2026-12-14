@@ -23,20 +23,44 @@ with_extra_test() {
 }
 
 unset BUSBAR_SHA256SUMS BUSBAR_ADMIN_SHA256SUMS BUSBAR_EXPECTED_VERSION BUSBAR_ADMIN_EXPECTED_VERSION
+unset BUSBAR_RELEASE_TAG BUSBAR_ADMIN_RELEASE_TAG
 sh scripts/ci/check_formulae.sh >/dev/null
-(export BUSBAR_SHA256SUMS=busbar.sums; reject 'BUSBAR_EXPECTED_VERSION is required')
-(export BUSBAR_ADMIN_SHA256SUMS=admin.sums; reject 'BUSBAR_ADMIN_EXPECTED_VERSION is required')
+
+for prefix in BUSBAR BUSBAR_ADMIN; do
+  for manifest in unset empty valid; do
+    for version in unset empty valid; do
+      for tag in unset empty valid; do
+        case "$manifest/$version/$tag" in unset/unset/unset|valid/valid/valid) continue ;; esac
+        (
+          case "$manifest" in
+            empty) export "${prefix}_SHA256SUMS=" ;;
+            valid) export "${prefix}_SHA256SUMS=release.sums" ;;
+          esac
+          case "$version" in
+            empty) export "${prefix}_EXPECTED_VERSION=" ;;
+            valid) export "${prefix}_EXPECTED_VERSION=1.2.3" ;;
+          esac
+          case "$tag" in
+            empty) export "${prefix}_RELEASE_TAG=" ;;
+            valid) export "${prefix}_RELEASE_TAG=v1.2.3" ;;
+          esac
+          reject "${prefix}_SHA256SUMS, ${prefix}_EXPECTED_VERSION, and ${prefix}_RELEASE_TAG must all be nonempty"
+        ) || { echo "FAIL: $prefix release inputs ($manifest/$version/$tag)" >&2; exit 1; }
+      done
+    done
+  done
+done
 
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/set-shas" <<'EOF'
 #!/bin/sh
 set -eu
 [ "${FAIL_SET_SHAS:-0}" -eq 0 ] || exit 42
-[ "$#" -eq 6 ] && [ "$2" = --check-shas ] &&
-  [ "$3" = --checksums ] && [ "$5" = --expected-version ] || exit 1
+[ "$#" -eq 8 ] && [ "$2" = --check-shas ] &&
+  [ "$3" = --checksums ] && [ "$5" = --expected-version ] && [ "$7" = --release-tag ] || exit 1
 case "$1" in
-  Formula/busbar.rb) [ "$4" = 'busbar sums' ] && [ "$6" = 1.2.3 ] ;;
-  Formula/busbar-admin.rb) [ "$4" = 'admin sums' ] && [ "$6" = 4.5.6 ] ;;
+  Formula/busbar.rb) [ "$4" = 'busbar sums' ] && [ "$6" = 1.2.3 ] && [ "$8" = v1.2.3 ] ;;
+  Formula/busbar-admin.rb) [ "$4" = 'admin sums' ] && [ "$6" = 4.5.6 ] && [ "$8" = v4.5.6 ] ;;
   *) exit 1 ;;
 esac || exit 1
 printf '%s\n' "$1" >> checksum-calls
@@ -45,19 +69,32 @@ chmod +x "$tmp/bin/set-shas"
 (
   cd "$tmp"
   PATH="$tmp/bin:$PATH" BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 \
-    BUSBAR_ADMIN_SHA256SUMS='admin sums' BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 \
+    BUSBAR_RELEASE_TAG=v1.2.3 BUSBAR_ADMIN_SHA256SUMS='admin sums' \
+    BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
     sh "$repo/scripts/ci/check_formulae.sh"
 ) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
 (
   export PATH="$tmp/bin:$PATH" FAIL_SET_SHAS=1
-  export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3
+  export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
   reject 'Formula/busbar.rb: release checksum verification'
 )
 
 sed 's/brew upgrade busbar$/brew upgrade busbar typo/' README.md > "$tmp/README.md"
 reject 'README brew upgrade targets'
 cp README.md "$tmp/README.md"
+
+for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
+  awk '{ print } /bin\.install "|\.install "providers\.yaml"/ { print "    raise \"boom\"" }' \
+    "$formula" > "$tmp/$formula"
+  case "$formula" in
+    Formula/*) reject 'possible exit after bin.install' ;;
+    *) reject 'possible exit after system "cargo", "install"' ;;
+  esac
+  awk '{ print } /^    assert_match/ { print "    raise \"boom\"" }' "$formula" > "$tmp/$formula"
+  reject 'possible exit after version assert_match'
+  cp "$formula" "$tmp/$formula"
+done
 
 for formula in Formula/busbar.rb core-submission/busbar.rb; do
   sed "/shell_output/s/\"/'/g" "$formula" > "$tmp/$formula"

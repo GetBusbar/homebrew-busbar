@@ -3,7 +3,7 @@
 # Hermetic CI checks syntax, bindings, and digest uniqueness without fetching release assets.
 # Release publishing can supply verified SHA256SUMS files inside the checkout via
 # BUSBAR_SHA256SUMS and BUSBAR_ADMIN_SHA256SUMS, with the corresponding
-# *_EXPECTED_VERSION set and set-shas on PATH.
+# *_EXPECTED_VERSION and *_RELEASE_TAG set and set-shas on PATH.
 set -eu
 fail=0
 cr=$(printf '\r')
@@ -64,17 +64,20 @@ EOF
   [ "$bumps" -eq 0 ] || err "$f: references bump.yml"
 done
 verify_release_checksums() {
-  if [ -z "$4" ]; then
-    err "$1: $3 is required when a checksum manifest is supplied"
+  if [ -z "$3" ] || [ -z "$4" ] || [ -z "$5" ]; then
+    err "$1: ${2}_SHA256SUMS, ${2}_EXPECTED_VERSION, and ${2}_RELEASE_TAG must all be nonempty for release verification"
   else
-    set-shas "$1" --check-shas --checksums "$2" --expected-version "$4" || err "$1: release checksum verification"
+    set-shas "$1" --check-shas --checksums "$3" --expected-version "$4" --release-tag "$5" ||
+      err "$1: release checksum verification"
   fi
 }
-if [ "${BUSBAR_SHA256SUMS+x}" = x ]; then
-  verify_release_checksums Formula/busbar.rb "$BUSBAR_SHA256SUMS" BUSBAR_EXPECTED_VERSION "${BUSBAR_EXPECTED_VERSION-}"
+if [ -n "${BUSBAR_SHA256SUMS+x}${BUSBAR_EXPECTED_VERSION+x}${BUSBAR_RELEASE_TAG+x}" ]; then
+  verify_release_checksums Formula/busbar.rb BUSBAR "${BUSBAR_SHA256SUMS-}" \
+    "${BUSBAR_EXPECTED_VERSION-}" "${BUSBAR_RELEASE_TAG-}"
 fi
-if [ "${BUSBAR_ADMIN_SHA256SUMS+x}" = x ]; then
-  verify_release_checksums Formula/busbar-admin.rb "$BUSBAR_ADMIN_SHA256SUMS" BUSBAR_ADMIN_EXPECTED_VERSION "${BUSBAR_ADMIN_EXPECTED_VERSION-}"
+if [ -n "${BUSBAR_ADMIN_SHA256SUMS+x}${BUSBAR_ADMIN_EXPECTED_VERSION+x}${BUSBAR_ADMIN_RELEASE_TAG+x}" ]; then
+  verify_release_checksums Formula/busbar-admin.rb BUSBAR_ADMIN "${BUSBAR_ADMIN_SHA256SUMS-}" \
+    "${BUSBAR_ADMIN_EXPECTED_VERSION-}" "${BUSBAR_ADMIN_RELEASE_TAG-}"
 fi
 ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 upgrades=$(grep_allow_no_match -o 'brew upgrade[^#]*' README.md)
