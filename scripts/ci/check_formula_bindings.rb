@@ -135,19 +135,7 @@ def platform_scope(node)
   [platform, node.dig(2, 2, 1)] if platform
 end
 
-def verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, targets)
-  statements.each do |node|
-    Array(dependencies.delete(node.object_id)).each do |required_os, required_arch|
-      excluded = targets.find do |os, arch|
-        (required_os && os != required_os) || (required_arch && arch != required_arch)
-      end
-      if excluded
-        raise "depends_on #{required_os || required_arch} does not match enclosing platform target #{excluded.join('/')}"
-      end
-    end
-  end
-  return verify_platform_children(statements, dependencies, targets) unless assets
-
+def verify_scope(statements, version, assets, validated_urls, validated_shas, targets, supported)
   pending = nil
   statements.each do |node|
     next if node == [:void_stmt]
@@ -162,6 +150,10 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, de
 
       raise "duplicate archive URL #{pending}" if assets.key?(pending)
 
+      unsupported = (targets - supported).first
+      if unsupported
+        raise "archive #{pending} applies to unsupported platform #{unsupported.join('/')}"
+      end
       raise "archive #{pending} has no active platform target" if targets.empty?
 
       targets.each { |os, arch| verify_archive(pending, os, arch) }
@@ -175,8 +167,8 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, de
       validated_urls << node
     elsif (child = platform_scope(node))
       platform, body = child
-      verify_scope(body, version, assets, validated_urls, validated_shas, dependencies,
-                   selected_targets(targets, platform))
+      verify_scope(body, version, assets, validated_urls, validated_shas,
+                   selected_targets(targets, platform), supported)
     end
   end
   raise "url is missing a following valid sha256" if pending
@@ -187,12 +179,21 @@ def selected_targets(targets, platform)
   targets.select { |os, arch| (!block_os || os == block_os) && (!block_arch || arch == block_arch) }
 end
 
-def verify_platform_children(statements, dependencies, targets)
+def verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   statements.each do |node|
+    Array(dependencies.delete(node.object_id)).each do |requirement|
+      blocked = targets - selected_targets(targets, requirement)
+      incompatible = (blocked & supported).first
+      if incompatible
+        raise "depends_on #{requirement.compact.first} does not match enclosing platform target #{incompatible.join('/')}"
+      end
+      excluded.concat(blocked)
+    end
+
     next unless (child = platform_scope(node))
 
     platform, body = child
-    verify_scope(body, nil, nil, nil, nil, dependencies, selected_targets(targets, platform))
+    verify_platform_dependencies(body, dependencies, selected_targets(targets, platform), supported, excluded)
   end
 end
 
@@ -446,13 +447,22 @@ def test_blocks(statements)
     next false unless node[0] == :method_add_block
 
     call = node[1]
-    call = call[1] if call[0] == :method_add_arg
-    case call[0]
-    when :fcall, :command
-      call.dig(1, 1) == "test"
-    when :call, :command_call
-      self_reference?(call[1]) && call.dig(3, 1) == "test"
+    if call[0] == :method_add_arg
+      args = call[2]
+      call = call[1]
     end
+    is_test = case call[0]
+              when :fcall, :command
+                call.dig(1, 1) == "test"
+              when :call, :command_call
+                self_reference?(call[1]) && call.dig(3, 1) == "test"
+              end
+    next false unless is_test
+
+    if %i[command command_call].include?(call[0]) || ![nil, [], [:arg_paren, nil]].include?(args)
+      raise "test declaration must take zero arguments"
+    end
+    true
   end
 end
 
@@ -554,14 +564,17 @@ begin
     raise "head declarations are unsupported in prebuilt formulae"
   end
 
-  targets = [[:macos, :arm64], [:macos, :x86_64], [:linux, :x86_64]]
-  targets << [:linux, :arm64] unless release_repo && binary == "busbar-admin"
+  targets = [[:macos, :arm64], [:macos, :x86_64], [:linux, :x86_64], [:linux, :arm64]]
+  supported = release_repo && binary == "busbar-admin" ? targets.first(3) : targets
   dependencies = {}
   declarations(tree, "depends_on").each do |node|
     requirements = dependency(node)
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
   version, version_index = verify_version(statements, release_repo, source)
+  excluded = []
+  verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
+  verify_dependency_coverage(dependencies)
   # The source formula has a single source tarball and builds on the host.
   if release_repo
     verify_install(statements, binary)
@@ -570,8 +583,7 @@ begin
     assets = {}
     validated_urls = []
     validated_shas = []
-    verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, targets)
-    verify_dependency_coverage(dependencies)
+    verify_scope(statements, version, assets, validated_urls, validated_shas, targets - excluded, supported)
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end
@@ -583,10 +595,8 @@ begin
     expected << "aarch64-unknown-linux-gnu" if binary == "busbar"
     stem = binary == "busbar-admin" ? "#{binary}-v#{version}" : binary
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
-    raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == targets.sort
+    raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == supported.sort
   else
-    verify_scope(statements, nil, nil, nil, nil, dependencies, targets)
-    verify_dependency_coverage(dependencies)
     verify_source_archive(statements, tree, version)
     verify_source_head(statements, tree)
     verify_source_build_dependency(statements)

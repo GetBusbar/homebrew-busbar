@@ -116,6 +116,13 @@ for binary in busbar busbar-admin; do
   reject "Formula/$binary.rb: expected exactly one class-level test block"
   cp "Formula/$binary.rb" "$tmp/Formula/$binary.rb"
 done
+for declaration in 'test("smoke")' 'test(name: "x")' 'self.test "smoke"'; do
+  sed "s/^  test do$/  $declaration do/" Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+  reject 'test declaration must take zero arguments'
+done
+sed 's/^  test do$/  test() do/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 sed 's@/busbar-admin --version@/busbar --version@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 reject 'test block must assert the installed busbar-admin version'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
@@ -231,6 +238,19 @@ sed '/^  version /d' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected exactly one version declaration, got 0'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
+sed '/depends_on arch: :x86_64/d' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'applies to unsupported platform linux/arm64'
+awk '
+  /^    depends_on arch: :x86_64/ { print "    on_intel do"; next }
+  { print }
+  /^    sha256 / { print "    end" }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+awk '
+  /^    depends_on arch: :x86_64/ { print "    on_arm do\n      depends_on :macos\n    end"; next }
+  { print }
+' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 sed 's/depends_on arch: :x86_64/depends_on :arch => :x86_64/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 sed 's/depends_on arch: :x86_64/depends_on({ arch: :x86_64 })/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
@@ -284,7 +304,7 @@ reject 'depends_on arm64 does not match enclosing platform target linux/x86_64'
 awk '{ print } /^  on_linux do$/ { print "    depends_on :macos" }' \
   Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'depends_on macos does not match enclosing platform target linux/x86_64'
-sed -e 's/on_macos do/if OS.mac?/' -e 's/on_linux do/if OS.linux?/' \
+sed -e 's/on_macos do/if OS.mac?/' -e 's/on_linux do/if ((OS.linux?))/' \
   -e 's/on_arm do/if Hardware::CPU.arm?/' -e 's/on_intel do/if Hardware::CPU.intel?/' \
   Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }

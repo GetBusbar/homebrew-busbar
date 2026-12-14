@@ -250,11 +250,18 @@ impl Confined {
             }
             Ok(())
         })();
-        if result.is_err() {
+        if let Err(original) = result {
             // This invocation created the temporary file.
-            unsafe { unlinkat(dir, name.as_ptr(), 0) };
+            if unsafe { unlinkat(dir, name.as_ptr(), 0) } != 0 {
+                let cleanup = io::Error::last_os_error();
+                if cleanup.kind() != io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "{original}; failed to remove staging file {name:?}: {cleanup}"
+                    ));
+                }
+            }
+            return Err(original);
         }
-        result?;
         self.parent.sync_all().map_err(|e| {
             format!(
                 "{}: failed to sync parent directory after atomic rename (replacement is visible, durability unconfirmed): {e}",
