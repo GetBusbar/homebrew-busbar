@@ -196,10 +196,16 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     }
 }
 
-fn is_formula_class(code: &str) -> bool {
-    code.strip_prefix("class ")
+fn formula_class_declaration(code: &str) -> Option<(&str, &str)> {
+    code.strip_prefix("class")
+        .filter(|rest| rest.starts_with(|c: char| matches!(c, ' ' | '\t')))
         .and_then(|declaration| declaration.split_once('<'))
-        .is_some_and(|(_, superclass)| matches!(superclass.trim(), "Formula" | "::Formula"))
+        .map(|(name, superclass)| (name.trim(), superclass.trim()))
+}
+
+fn is_formula_class(code: &str) -> bool {
+    formula_class_declaration(code)
+        .is_some_and(|(_, superclass)| matches!(superclass, "Formula" | "::Formula"))
 }
 
 /// Returns the explicit formula version, if one is declared.
@@ -1882,10 +1888,8 @@ fn extract_slots(
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
                     if modeled && matches!(kind, BlockKind::Formula) {
-                        documented_targets = code
-                            .strip_prefix("class ")
-                            .and_then(|declaration| declaration.split_once('<'))
-                            .and_then(|(name, _)| match name.trim() {
+                        documented_targets =
+                            formula_class_declaration(code).and_then(|(name, _)| match name {
                                 "Busbar" => Some(&BUSBAR_TARGETS[..]),
                                 "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
                                 _ => None,
@@ -4645,6 +4649,33 @@ mod tests {
             writeln!(manifest, "{sha}  asset-{index}").unwrap();
         }
         assert!(parse_checksums_file(&manifest).unwrap_err().contains("exceeds 65536 entries"));
+    }
+
+    #[test]
+    fn tab_delimited_formula_class_recognizes_version_and_targets() {
+        let dir = Dir::new("tab-class");
+        let source = include_str!("../../../Formula/busbar.rb")
+            .replacen("class Busbar < Formula", "class\tBusbar < Formula", 1);
+        assert_eq!(formula_version(&source).unwrap(), Some("1.5.5"));
+        verify_formula(&source).unwrap();
+
+        let path = dir.0.join("busbar.rb");
+        fs::write(&path, &source).unwrap();
+        let (_, manifest) = include_str!("../tests/golden/6c97aa5/inputs.txt")
+            .split_once('\n')
+            .unwrap();
+        fs::write(dir.0.join("--release.sums"), manifest).unwrap();
+        run_in_os(
+            &dir.0,
+            &[
+                "busbar.rb",
+                "--check-shas",
+                "--checksums=--release.sums",
+                "--expected-version=1.5.5",
+                "--release-tag=v1.5.5",
+            ],
+        )
+        .unwrap();
     }
 
     #[test]

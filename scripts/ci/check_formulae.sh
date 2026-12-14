@@ -67,7 +67,7 @@ verify_release_checksums() {
   if [ -z "$3" ] || [ -z "$4" ] || [ -z "$5" ]; then
     err "$1: ${2}_SHA256SUMS, ${2}_EXPECTED_VERSION, and ${2}_RELEASE_TAG must all be nonempty for release verification"
   else
-    set-shas "$1" --check-shas --checksums "$3" --expected-version "$4" --release-tag "$5" ||
+    set-shas "$1" --check-shas "--checksums=$3" "--expected-version=$4" "--release-tag=$5" ||
       err "$1: release checksum verification"
   fi
 }
