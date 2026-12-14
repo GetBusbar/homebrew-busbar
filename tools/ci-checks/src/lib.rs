@@ -401,6 +401,13 @@ fn url_line(line: &str) -> Option<Option<&str>> {
 
 fn asset_from_url(raw_url: &str, target_version: Option<&str>) -> Result<String> {
     const VERSION_PLACEHOLDER: &str = "#{version}";
+    let url = raw_url.strip_prefix("#{BASE}/").unwrap_or(raw_url);
+    if url.split(VERSION_PLACEHOLDER).any(|literal| {
+        literal.contains(['?', '#', '\\'])
+            || literal.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    }) {
+        return Err(format!("url '{raw_url}' contains unsupported URL characters"));
+    }
     let (_, tail) = raw_url
         .rsplit_once('/')
         .ok_or_else(|| format!("url '{}' has no archive filename", raw_url))?;
@@ -428,12 +435,6 @@ fn asset_from_url(raw_url: &str, target_version: Option<&str>) -> Result<String>
         }
         tail.to_string()
     };
-    if resolved.contains("#{") {
-        return Err(format!(
-            "url '{}' has an unsupported interpolation in archive filename",
-            raw_url
-        ));
-    }
     validate_asset_name(&resolved)
         .map_err(|_| format!("url '{}' has an invalid archive filename", raw_url))?;
     Ok(resolved)
@@ -1203,7 +1204,13 @@ fn arch_dependency_arguments(code: &str) -> Option<(&str, bool)> {
     let tail = tail.trim_start();
     let parenthesized = tail.starts_with('(');
     let arguments = tail.strip_prefix('(').map_or(tail, str::trim_start);
-    Some((arguments.strip_prefix("arch:")?.trim_start(), parenthesized))
+    let value = arguments.strip_prefix("arch:").or_else(|| {
+        arguments
+            .strip_prefix(":arch")?
+            .trim_start()
+            .strip_prefix("=>")
+    })?;
+    Some((value.trim_start(), parenthesized))
 }
 
 fn depends_on_arch(code: &str) -> Result<Option<TargetArch>> {
@@ -1312,28 +1319,23 @@ fn has_versioned_release_path(url: &str) -> bool {
     let path = url.split_once("://").map_or(url, |(_, rest)| {
         rest.find('/').map_or("", |start| &rest[start..])
     });
-    !url.split("#{version}")
-        .any(|literal| {
-            literal.contains(['#', '?', '\\'])
-                || literal.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        })
-        && path.rsplit_once('/').is_some_and(|(directory, _)| {
-            let mut has_version = false;
-            for part in directory.split('/') {
-                // URL parsers also normalize percent-encoded dots.
-                if matches!(part, "." | "..")
-                    || (part.contains('%')
-                        && matches!(
-                            part.replace("%2e", ".").replace("%2E", ".").as_str(),
-                            "." | ".."
-                        ))
-                {
-                    return false;
-                }
-                has_version |= matches!(part, "#{version}" | "v#{version}");
+    path.rsplit_once('/').is_some_and(|(directory, _)| {
+        let mut has_version = false;
+        for part in directory.split('/') {
+            // URL parsers also normalize percent-encoded dots.
+            if matches!(part, "." | "..")
+                || (part.contains('%')
+                    && matches!(
+                        part.replace("%2e", ".").replace("%2E", ".").as_str(),
+                        "." | ".."
+                    ))
+            {
+                return false;
             }
-            has_version
-        })
+            has_version |= matches!(part, "#{version}" | "v#{version}");
+        }
+        has_version
+    })
 }
 
 fn extract_slots(
@@ -1432,6 +1434,7 @@ fn extract_slots(
                     "url declaration is outside modeled formula platform blocks".to_string()
                 );
             }
+            let asset = asset_from_url(raw_url, target_version)?;
             if version_bump {
                 if raw_url
                     .strip_prefix("#{BASE}/")
@@ -1449,7 +1452,7 @@ fn extract_slots(
                     ));
                 }
             }
-            pending_url = Some((asset_from_url(raw_url, target_version)?, scope));
+            pending_url = Some((asset, scope));
             continue;
         }
 
@@ -2330,6 +2333,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsupported_direct_url_characters_without_writing() {
+        let dir = Dir::new("direct-url-characters");
+        let sums = format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d'));
+        let checksums = Checksums::Manifest(parse_checksums_file(&sums).unwrap());
+        for suffix in ["?download", "#download", " ", "\\download", "\u{7f}"] {
+            let original = formula("1.5.5", &two('a', 'b')).replace(
+                &format!("#{{BASE}}/{MAC_ARM}"),
+                &format!("https://example.com/releases/v#{{version}}/{MAC_ARM}{suffix}"),
+            );
+            let path = dir.write(&original);
+            for version in [None, Some("1.5.6")] {
+                let error = update(&dir.0, &path, &checksums, version).unwrap_err();
+                assert!(error.contains("contains unsupported URL characters"), "{error}");
+                assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn rejects_dot_segments_in_direct_archive_urls_without_writing() {
         let dir = Dir::new("direct-url-dot-segments");
         for segment in [".", "..", "%2e", ".%2E", "%2E%2e"] {
@@ -3177,6 +3199,21 @@ mod tests {
         assert_eq!(verify_formula(&template.replace(":ARCH", ":x86_64")).unwrap(), [LINUX_INTEL]);
         assert!(verify_formula(&template.replace(":ARCH", ":arm64"))
             .unwrap_err().contains("does not match enclosing arm64 block"));
+    }
+
+    #[test]
+    fn contradictory_hash_rocket_arch_dependency_leaves_formula_bytes_intact() {
+        let dir = Dir::new("hash-rocket-arch");
+        let original = formula("1.5.5", &two('a', 'b')).replace(
+            "    on_intel do\n",
+            "    on_intel do\n      depends_on :arch => :arm64\n",
+        );
+        let path = dir.write(&original);
+        assert_eq!(
+            update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+            "conflicting architecture constraints in formula block"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
     }
 
     #[test]
