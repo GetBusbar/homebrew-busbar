@@ -12,22 +12,48 @@ def command(node, name)
 end
 
 def dependency(node)
-  args = command(node, "depends_on")
-  return unless args
+  args = if node[0] == :method_add_arg
+    node.dig(2, 1, 1)
+  elsif node[0] == :command_call
+    node.dig(4, 1)
+  else
+    command(node, "depends_on")
+  end
+  return unless args.is_a?(Array)
 
+  keys = {}
+  arch = nil
   args.each do |arg|
-    next unless arg[0] == :bare_assoc_hash
+    next unless arg.is_a?(Array) && %i[bare_assoc_hash hash].include?(arg[0])
 
-    arg[1].each do |assoc|
-      next unless assoc[0] == :assoc_new && assoc.dig(1, 0) == :@label && assoc.dig(1, 1) == "arch:"
+    entries = arg[0] == :hash ? arg.dig(1, 1) : arg[1]
+    (entries || []).each do |assoc|
+      next unless assoc[0] == :assoc_new
 
-      arch = assoc.dig(2, 1, 1, 1) if assoc.dig(2, 0) == :symbol_literal
-      raise "unsupported depends_on arch constraint" unless %w[arm64 x86_64].include?(arch)
+      key = assoc[1]
+      name = case key[0]
+             when :@label then key[1].delete_suffix(":")
+             when :symbol_literal then key.dig(1, 1, 1)
+             when :dyna_symbol
+               parts = key[1].drop(1)
+               if parts.size != 1 || parts[0][0] != :@tstring_content || parts[0][1].include?("\\")
+                 raise "unsupported depends_on keyword key"
+               end
 
-      return arch.to_sym
+               parts[0][1]
+             end
+      next unless name
+
+      raise "duplicate depends_on keyword #{name}:" if keys.key?(name)
+
+      keys[name] = true
+      if name == "arch"
+        arch = assoc.dig(2, 1, 1, 1) if assoc.dig(2, 0) == :symbol_literal
+        raise "unsupported depends_on arch constraint" unless %w[arm64 x86_64].include?(arch)
+      end
     end
   end
-  nil
+  arch&.to_sym
 end
 
 def string_parts(args)
@@ -70,8 +96,13 @@ def verify_archive(asset, os, arch)
   end
 end
 
-def verify_scope(statements, version, assets, validated_urls, validated_shas, os = nil, arch = nil)
-  constraints = ([arch] + statements.map { |node| dependency(node) }).compact.uniq
+def verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, os = nil, arch = nil)
+  statements.each do |node|
+    if %i[if_mod unless_mod].include?(node[0]) && dependencies.key?(node[2].object_id)
+      raise "architecture dependency must be a standalone declaration in a modeled platform block"
+    end
+  end
+  constraints = ([arch] + statements.map { |node| dependencies.delete(node.object_id) }).compact.uniq
   raise "conflicting architecture constraints" if constraints.size > 1
 
   arch = constraints.first
@@ -109,7 +140,7 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, os
         raise "conflicting platform blocks"
       end
 
-      verify_scope(node.dig(2, 2, 1), version, assets, validated_urls, validated_shas,
+      verify_scope(node.dig(2, 2, 1), version, assets, validated_urls, validated_shas, dependencies,
                    block_os || os, block_arch || arch)
     end
   end
@@ -123,13 +154,13 @@ def declarations(node, name)
             when :command
               node.dig(1, 1) == name
             when :fcall, :vcall
-              name != "version" && node.dig(1, 1) == name
+              %w[url sha256].include?(name) && node.dig(1, 1) == name
             when :command_call, :call
-              (node[0] == :command_call || name != "version") && node.dig(3, 1) == name &&
+              (node[0] == :command_call || %w[url sha256].include?(name)) && node.dig(3, 1) == name &&
                 (name == "sha256" || self_reference?(node[1]))
             when :method_add_arg
               receiver = node[1]
-              name == "version" && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
+              %w[version depends_on].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
                 ((receiver[0] == :fcall && receiver.dig(1, 1) == name) ||
                  (receiver[0] == :call && receiver.dig(3, 1) == name && self_reference?(receiver[1])))
             end
@@ -145,7 +176,7 @@ def sha256_declarations(tree)
   declarations(tree, "sha256")
 end
 
-def verify_version(statements, tap_formula)
+def verify_version(statements, tap_formula, source)
   versions = declarations(statements, "version")
   unless versions.all? { |node| statements.any? { |statement| statement.equal?(node) } }
     raise "nested version declaration in the formula class body"
@@ -160,6 +191,12 @@ def verify_version(statements, tap_formula)
   version = parts[0][1] if parts.size == 1 && parts[0][0] == :@tstring_content
   unless version && version.bytesize <= 128 && version.match?(/\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z/)
     raise "expected a stable release version MAJOR.MINOR.PATCH of at most 128 bytes"
+  end
+
+  unless Ripper.lex(source).each_cons(2).any? { |opening, content|
+    opening[1] == :on_tstring_beg && opening[2] == '"' && content[0] == parts[0][2]
+  }
+    raise 'expected a double-quoted version literal'
   end
 
   [version, statements.index { |statement| statement.equal?(versions.first) }]
@@ -253,7 +290,8 @@ end
 
 path, release_repo = ARGV
 begin
-  tree = Ripper.sexp(File.read(path))
+  source = File.read(path)
+  tree = Ripper.sexp(source)
   raise "could not parse Ruby" unless tree
 
   formulae = tree[1].select { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
@@ -267,7 +305,12 @@ begin
     raise "expected 'class #{expected_class} < Formula' for #{File.basename(path)}"
   end
 
-  version, version_index = verify_version(statements, release_repo)
+  dependencies = {}
+  declarations(tree, "depends_on").each do |node|
+    arch = dependency(node)
+    dependencies[node.object_id] = arch if arch
+  end
+  version, version_index = verify_version(statements, release_repo, source)
   # The source formula has a single source tarball and builds on the host.
   if version
     verify_install(statements, binary)
@@ -275,7 +318,8 @@ begin
     assets = []
     validated_urls = []
     validated_shas = []
-    verify_scope(statements, version, assets, validated_urls, validated_shas)
+    verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies)
+    raise "architecture dependency must be a standalone declaration in a modeled platform block" unless dependencies.empty?
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end

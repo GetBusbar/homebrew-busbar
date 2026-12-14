@@ -9,7 +9,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -219,52 +219,98 @@ impl Confined {
         if result.is_err() {
             // This invocation created the temporary file.
             unsafe { unlinkat(dir, name.as_ptr(), 0) };
-        } else {
-            // The rename already succeeded, so a directory sync failure cannot roll it back.
-            let _ = self.parent.sync_all();
         }
-        result
+        result?;
+        self.parent.sync_all().map_err(|e| {
+            format!(
+                "{}: failed to sync parent directory after atomic rename (replacement is visible, durability unconfirmed): {e}",
+                self.path.display()
+            )
+        })
     }
 }
 
-/// Rejects parent traversal and opens every directory component without following symlinks.
-pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
-    let io = |e| format!("{}: {}", path.display(), e);
-    let raw_path = path.as_os_str().as_bytes();
-    if raw_path.ends_with(b"/") || raw_path.ends_with(b"/.") {
-        return Err(format!("{}: expected a regular file path", path.display()));
-    }
-    if path.components().any(|c| c == Component::ParentDir) {
-        return Err(format!("{}: path must not contain '..' components", path.display()));
+pub(crate) struct Root {
+    directory: File,
+    path: PathBuf,
+}
+
+impl Root {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let directory = File::options()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_CLOEXEC)
+            .open(path)
+            .map_err(|e| format!("cannot open working directory {}: {e}", path.display()))?;
+        Ok(Self {
+            directory,
+            path: path.to_owned(),
+        })
     }
 
-    let canonical_root = fs::canonicalize(root).map_err(io)?;
-    let relative = if path.is_absolute() {
-        // On macOS callers may use the platform spelling of the trusted root, such as /var.
-        path.strip_prefix(&canonical_root)
-            .or_else(|_| path.strip_prefix(root))
-            .map_err(|_| format!("{}: path resolves outside the working directory {}", path.display(), canonical_root.display()))?
-    } else {
-        path
-    };
-    let full = canonical_root.join(relative);
-    let name = relative.file_name()
-        .ok_or_else(|| format!("{}: expected a regular file path", path.display()))?;
-    let name = component_name(name).map_err(io)?;
-    let mut parent = File::open("/").map_err(io)?;
-    let mut components = full.parent().expect("path is absolute").components().peekable();
-    while let Some(component) = components.next() {
-        if let Component::Normal(name) = component {
-            let name = component_name(name).map_err(io)?;
-            let flags = if components.peek().is_some() {
-                ANCESTOR_OPEN
-            } else {
-                O_RDONLY | O_DIRECTORY
-            };
-            parent = open_at(&parent, &name, flags).map_err(io)?;
+    fn relative<'a>(&self, path: &'a Path) -> Result<&'a Path> {
+        if !path.is_absolute() {
+            return Ok(path);
         }
+        let root = self.directory
+            .metadata()
+            .map_err(|e| format!("cannot inspect working directory {}: {e}", self.path.display()))?;
+        // Find the first prefix that names the retained directory, including
+        // platform aliases such as /var on macOS. Walk the suffix with openat.
+        let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+        for prefix in ancestors.into_iter().rev() {
+            let Ok(metadata) = fs::metadata(prefix) else {
+                break;
+            };
+            if (metadata.dev(), metadata.ino()) == (root.dev(), root.ino()) {
+                return Ok(path.strip_prefix(prefix).expect("ancestor is a prefix"));
+            }
+        }
+        Err(format!(
+            "{}: path resolves outside the working directory {}",
+            path.display(),
+            self.path.display()
+        ))
     }
-    let confined = Confined { path: full, parent, name };
-    confined.open()?;
-    Ok(confined)
+
+    pub(crate) fn confine(&self, path: &Path) -> Result<Confined> {
+        let io = |e| format!("{}: {}", path.display(), e);
+        let raw_path = path.as_os_str().as_bytes();
+        if raw_path.ends_with(b"/") || raw_path.ends_with(b"/.") {
+            return Err(format!("{}: expected a regular file path", path.display()));
+        }
+        if path.components().any(|c| c == Component::ParentDir) {
+            return Err(format!("{}: path must not contain '..' components", path.display()));
+        }
+
+        let relative = self.relative(path)?;
+        let name = relative.file_name()
+            .ok_or_else(|| format!("{}: expected a regular file path", path.display()))?;
+        let name = component_name(name).map_err(io)?;
+        let mut parent = self.directory.try_clone().map_err(io)?;
+        let mut components = relative.parent().expect("file has a parent").components().peekable();
+        while let Some(component) = components.next() {
+            if let Component::Normal(name) = component {
+                let name = component_name(name).map_err(io)?;
+                let flags = if components.peek().is_some() {
+                    ANCESTOR_OPEN
+                } else {
+                    O_RDONLY | O_DIRECTORY
+                };
+                parent = open_at(&parent, &name, flags).map_err(io)?;
+            }
+        }
+        let confined = Confined {
+            path: self.path.join(path),
+            parent,
+            name,
+        };
+        confined.open()?;
+        Ok(confined)
+    }
+}
+
+/// Rejects parent traversal and opens each component beneath the retained root without following symlinks.
+pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
+    Root::open(root)?.confine(path)
 }
