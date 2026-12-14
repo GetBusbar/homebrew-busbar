@@ -95,11 +95,15 @@ reject 'expected a double-quoted version literal'
 
 sed 's/bin.install "busbar"/bin.install "bubsar"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'def install must call bin.install "busbar"'
+awk '{ print } /^  def install$/ { print "    return" }' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'unconditional exit before bin.install'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 for binary in busbar busbar-admin; do
   sed '/^[[:blank:]]*assert_match/d' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
   reject "test block must assert the installed $binary version"
+  awk '{ print } /^  test do$/ { print "    next" }' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
+  reject 'unconditional exit before version assert_match'
   with_extra_test "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
   reject "Formula/$binary.rb: expected exactly one class-level test block"
   cp "Formula/$binary.rb" "$tmp/Formula/$binary.rb"
@@ -119,6 +123,10 @@ done
 
 sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call system "cargo", "install", *std_cargo_args'
+awk '{ print } /^  def install$/ { print "    return" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'unconditional exit before system "cargo", "install"'
+sed 's@path: crate_path@path: "crates/busbar"@' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'std_cargo_args must use the crate path selected from dist/default and crates/busbar'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
 sed '/^  url /d; /^  sha256 /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
@@ -166,6 +174,8 @@ sed 's/version\.head? ? .* : \(.*\)$/\1 # version.head?/' \
 reject 'source formula test block must call version.head?'
 sed '/^    assert_match /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")'
+awk '{ print } /^  test do$/ { print "    next" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'unconditional exit before version assert_match'
 sed 's@assert_match expected,@assert_match //,@' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'with an anchored version regex'

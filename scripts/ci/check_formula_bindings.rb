@@ -252,6 +252,42 @@ def verify_source_archive(statements, tree, version)
   end
 end
 
+def unconditional_exit?(node)
+  return false unless node.is_a?(Array)
+
+  case node[0]
+  when :return, :return0, :next, :break, :redo, :retry
+    return true
+  when :paren
+    return Array(node[1]).any? { |statement| unconditional_exit?(statement) }
+  when :begin
+    body = node[1]
+    return body.drop(2).all?(&:nil?) && body[1].any? { |statement| unconditional_exit?(statement) }
+  end
+
+  node = node[1] if node[0] == :method_add_arg
+  name = case node[0]
+         when :fcall, :vcall, :command
+           node.dig(1, 1)
+         when :call, :command_call
+           receiver = node[1]
+           if self_reference?(receiver) ||
+              (%i[var_ref top_const_ref].include?(receiver[0]) && receiver.dig(1, 0) == :@const &&
+               %w[Kernel Process].include?(receiver.dig(1, 1)))
+             node.dig(3, 1)
+           end
+         end
+  %w[raise fail exit exit! abort throw].include?(name)
+end
+
+def reachable_statement?(body, requirement)
+  body.each_with_index do |node, index|
+    raise "unconditional exit before #{requirement}" if unconditional_exit?(node)
+    return true if yield(node, index)
+  end
+  false
+end
+
 def verify_install(statements, binary)
   methods = statements.select { |node| node[0] == :def && node.dig(1, 1) == "install" }
   body = methods.size == 1 ? methods.first.dig(3, 1) : []
@@ -263,7 +299,7 @@ def verify_install(statements, binary)
       [node]
     end
   end
-  valid = calls.any? do |node|
+  valid = reachable_statement?(calls, "bin.install") do |node|
     next false unless node.is_a?(Array) && node[0] == :command_call && node.dig(1, 0) == :vcall &&
                       node.dig(1, 1, 1) == "bin" && node.dig(2, 1) == "." &&
                       node.dig(3, 1) == "install"
@@ -277,7 +313,7 @@ end
 def verify_source_install(statements)
   methods = statements.select { |node| node[0] == :def && node.dig(1, 1) == "install" }
   body = methods.size == 1 ? methods.first.dig(3, 1) : []
-  valid = body.any? do |node|
+  valid = reachable_statement?(body, 'system "cargo", "install"') do |node, index|
     args = command(node, "system")
     next false unless args.is_a?(Array) && args[0] == :args_add_star &&
                       args[1].is_a?(Array) && args[1].size == 2
@@ -285,12 +321,29 @@ def verify_source_install(statements)
     first = string_parts([args[1][0]])
     second = string_parts([args[1][1]])
     splat = args[2]
-    first.size == 1 && first[0][0] == :@tstring_content && first[0][1] == "cargo" &&
-      second.size == 1 && second[0][0] == :@tstring_content && second[0][1] == "install" &&
-      splat.is_a?(Array) && splat[0] == :method_add_arg &&
-      splat.dig(1, 0) == :fcall && splat.dig(1, 1, 1) == "std_cargo_args"
+    next false unless first.size == 1 && first[0][0] == :@tstring_content && first[0][1] == "cargo" &&
+                      second.size == 1 && second[0][0] == :@tstring_content && second[0][1] == "install" &&
+                      splat.is_a?(Array) && splat[0] == :method_add_arg &&
+                      splat.dig(1, 0) == :fcall && splat.dig(1, 1, 1) == "std_cargo_args"
+
+    previous = body[index - 1] if index.positive?
+    unless selected_crate_path?(splat, previous)
+      raise "std_cargo_args must use the crate path selected from dist/default and crates/busbar"
+    end
+    true
   end
   raise "def install must call system \"cargo\", \"install\", *std_cargo_args(...)" unless valid
+end
+
+def selected_crate_path?(args, assignment)
+  return false unless assignment&.first == :assign && assignment.dig(1, 0) == :var_field &&
+                      assignment.dig(1, 1, 0) == :@ident
+
+  selection = 'File.exist?("dist/default/Cargo.toml") ? "dist/default" : "crates/busbar"'
+  variable = assignment.dig(1, 1, 1)
+  expected_assignment, expected_args = Ripper.sexp("#{variable} = #{selection}; std_cargo_args(path: #{variable})")[1]
+  without_token_positions(assignment) == without_token_positions(expected_assignment) &&
+    without_token_positions(args) == without_token_positions(expected_args)
 end
 
 def calls_version_head?(node)
@@ -348,7 +401,9 @@ def verify_prebuilt_test(statements, binary)
 
   assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/%s --version"))}
   expected = without_token_positions(Ripper.sexp(assertion % [binary, binary]).dig(1, 0))
-  valid = test_body(tests.first).any? { |node| without_token_positions(node) == expected }
+  valid = reachable_statement?(test_body(tests.first), "version assert_match") do |node|
+    without_token_positions(node) == expected
+  end
   raise "test block must assert the installed #{binary} version" unless valid
 end
 
@@ -359,7 +414,7 @@ def verify_source_test(statements)
   raise "source formula test block must call version.head?" unless calls_version_head?(test.dig(2, 2))
 
   body = test_body(test)
-  valid = body.each_with_index.any? do |node, index|
+  valid = reachable_statement?(body, "version assert_match") do |node, index|
     args = command(node, "assert_match")
     next false unless args.is_a?(Array) && args.size == 2
     previous = body[index - 1] if index.positive?
