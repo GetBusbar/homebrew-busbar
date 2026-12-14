@@ -1861,18 +1861,24 @@ fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to invoke ruby -c: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(bytes) {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed to feed formula to ruby -c: {e}"));
+    let stdin = child.stdin.take();
+    // Feed stdin concurrently while wait_with_output() drains stderr so large
+    // parser warnings cannot deadlock the pipe.
+    let (write_res, wait_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(bytes)
+            } else {
+                Ok(())
             }
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for ruby -c: {e}"))?;
+        });
+        let wait = child.wait_with_output();
+        let write = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("ruby -c stdin writer panicked")));
+        (write, wait)
+    });
+    let output = wait_res.map_err(|e| format!("failed waiting for ruby -c: {e}"))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         let summary = detail.trim();
@@ -1881,6 +1887,12 @@ fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
         } else {
             format!("formula failed Ruby syntax check: {summary}")
         });
+    }
+    if let Err(e) = write_res {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("failed to feed formula to ruby -c: {e}"));
+        }
+        return Err("ruby -c closed stdin before reading the full formula".to_string());
     }
     Ok(())
 }
@@ -5193,5 +5205,16 @@ mod tests {
             1,
         );
         verify_formula(&local_url_var).unwrap();
+    }
+
+    #[test]
+    fn check_ruby_syntax_drains_large_stderr_without_deadlock() {
+        let mut noisy = String::with_capacity(120_000);
+        noisy.push_str("class Noisy\n");
+        for _ in 0..4000 {
+            noisy.push_str("  /a/ =~ \"a\" if /x/\n");
+        }
+        noisy.push_str("end\n");
+        check_ruby_syntax(noisy.as_bytes()).unwrap();
     }
 }
