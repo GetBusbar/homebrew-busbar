@@ -242,6 +242,8 @@ impl Confined {
             if bytes.as_slice() != original {
                 return Err(conflict("file contents differ"));
             }
+            // POSIX renameat cannot combine the checks above with replacement.
+            // Manual saves require exclusive checkout access while set-shas is idle.
             // Both NUL-terminated names are relative to the same retained directory.
             if unsafe { renameat(dir, name.as_ptr(), dir, self.name.as_ptr()) } != 0 {
                 return Err(io(std::io::Error::last_os_error()));

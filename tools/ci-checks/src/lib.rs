@@ -27,7 +27,11 @@ Each checksum must be bound to the exact archive filename referenced by a url\n\
 declaration in the formula (either via a SHA256SUMS file or ASSET=SHA256 pairs).\n\
 For checksum-only updates, --expected-version requires the current formula\n\
 version to match VERSION before writing.\n\
-Positional bare SHA256 values are rejected to prevent silent architecture swaps.";
+Positional bare SHA256 values are rejected to prevent silent architecture swaps.\n\n\
+The directory lock serializes cooperating release writers. Before rename,\n\
+set-shas checks the formula's identity and contents for concurrent changes.\n\
+Manual editor saves require exclusive access to the checkout with no set-shas\n\
+running. POSIX renameat cannot atomically compare and replace the formula.";
 
 /// Why a run failed: bad command line (exit 2) or a failed operation (exit 1).
 #[derive(Debug, PartialEq)]
@@ -2337,10 +2341,17 @@ mod tests {
         let dir = Dir::new("direct-url-characters");
         let sums = format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d'));
         let checksums = Checksums::Manifest(parse_checksums_file(&sums).unwrap());
-        for suffix in ["?download", "#download", " ", "\\download", "\u{7f}"] {
+        for (directory, suffix) in [
+            ("releases", "?download"),
+            ("releases", "#download"),
+            ("releases", " "),
+            ("releases", "\\download"),
+            ("releases", "\u{7f}"),
+            ("release dir", ""),
+        ] {
             let original = formula("1.5.5", &two('a', 'b')).replace(
                 &format!("#{{BASE}}/{MAC_ARM}"),
-                &format!("https://example.com/releases/v#{{version}}/{MAC_ARM}{suffix}"),
+                &format!("https://example.com/{directory}/v#{{version}}/{MAC_ARM}{suffix}"),
             );
             let path = dir.write(&original);
             for version in [None, Some("1.5.6")] {
@@ -3244,6 +3255,15 @@ mod tests {
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
+    }
+
+    #[test]
+    fn help_documents_concurrent_writer_requirements() {
+        let help = run_in_os(Path::new("."), &["--help"]).unwrap();
+        assert!(help.contains("directory lock serializes cooperating release writers"));
+        assert!(help.contains("checks the formula's identity and contents for concurrent changes"));
+        assert!(help.contains("Manual editor saves require exclusive access to the checkout"));
+        assert!(help.contains("POSIX renameat cannot atomically compare and replace the formula"));
     }
 
     #[test]

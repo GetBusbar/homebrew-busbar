@@ -95,15 +95,23 @@ reject 'expected a double-quoted version literal'
 
 sed 's/bin.install "busbar"/bin.install "bubsar"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'def install must call bin.install "busbar"'
+for params in 'target' 'target:' 'target = nil, *rest, final'; do
+  sed "s/^  def install$/  def install($params)/" Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+  reject 'def install must accept a zero-argument call'
+done
 awk '{ print } /^  def install$/ { print "    return" }' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
-reject 'unconditional exit before bin.install'
+reject 'possible exit before bin.install'
+awk '{ print } /^  def install$/ { print "    return if OS.linux?" }' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'possible exit before bin.install'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 for binary in busbar busbar-admin; do
   sed '/^[[:blank:]]*assert_match/d' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
   reject "test block must assert the installed $binary version"
   awk '{ print } /^  test do$/ { print "    next" }' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
-  reject 'unconditional exit before version assert_match'
+  reject 'possible exit before version assert_match'
+  awk '{ print } /^  test do$/ { print "    next if OS.linux?" }' "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
+  reject 'possible exit before version assert_match'
   with_extra_test "Formula/$binary.rb" > "$tmp/Formula/$binary.rb"
   reject "Formula/$binary.rb: expected exactly one class-level test block"
   cp "Formula/$binary.rb" "$tmp/Formula/$binary.rb"
@@ -121,10 +129,21 @@ for edit in '/^  head /d' '/^  head /s/branch: "main"/branch: "other"/' \
   reject 'expected one class-level head "https://github.com/GetBusbar/busbar.git", branch: "main"'
 done
 
+sed '/^  depends_on "rust" => :build$/d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'expected class-level depends_on "rust" => :build'
+sed '/^  depends_on "rust" => :build$/s/$/ if OS.linux?/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'expected class-level depends_on "rust" => :build'
+
 sed 's/std_cargo_args/other_cargo_args/' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'def install must call system "cargo", "install", *std_cargo_args'
+for params in 'target' 'target:'; do
+  sed "s/^  def install$/  def install($params)/" core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+  reject 'def install must accept a zero-argument call'
+done
 awk '{ print } /^  def install$/ { print "    return" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
-reject 'unconditional exit before system "cargo", "install"'
+reject 'possible exit before system "cargo", "install"'
+awk '{ print } /^  def install$/ { print "    return if OS.linux?" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'possible exit before system "cargo", "install"'
 sed 's@path: crate_path@path: "crates/busbar"@' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'std_cargo_args must use the crate path selected from dist/default and crates/busbar'
 cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
@@ -175,7 +194,9 @@ reject 'source formula test block must call version.head?'
 sed '/^    assert_match /d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")'
 awk '{ print } /^  test do$/ { print "    next" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
-reject 'unconditional exit before version assert_match'
+reject 'possible exit before version assert_match'
+awk '{ print } /^  test do$/ { print "    next if OS.linux?" }' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'possible exit before version assert_match'
 sed 's@assert_match expected,@assert_match //,@' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'with an anchored version regex'
@@ -209,6 +230,10 @@ reject 'duplicate archive URL'
 sed '/^  version /d' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'expected exactly one version declaration, got 0'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+sed 's/depends_on arch: :x86_64/depends_on :arch => :x86_64/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
 awk '
   /^  def install/ {

@@ -41,3 +41,10 @@ brew upgrade busbar-admin   # if installed
 
 Formula updates are maintained on the private GitLab repository and mirrored here.
 Version and checksum updates must refer to the approved release artifacts.
+
+`set-shas` serializes cooperating release writers with a per-directory lock and
+checks the formula's identity and contents before renaming the staged update.
+Manual editor saves require exclusive access to the checkout. Wait for all
+`set-shas` runs to finish before saving and keep them stopped until the save
+completes. POSIX `renameat` cannot atomically compare and replace the file, so an
+uncooperating writer can still change it between the final check and the rename.
