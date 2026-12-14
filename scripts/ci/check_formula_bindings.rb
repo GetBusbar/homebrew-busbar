@@ -291,7 +291,7 @@ def sha256_declarations(tree)
   declarations(tree, "sha256")
 end
 
-def verify_version(statements, tap_formula, source)
+def verify_version(statements, tap_formula, source, source_lines)
   versions = declarations(statements, "version")
   unless versions.all? { |node| statements.any? { |statement| statement.equal?(node) } }
     raise "nested version declaration in the formula class body"
@@ -312,6 +312,14 @@ def verify_version(statements, tap_formula, source)
     opening[1] == :on_tstring_beg && opening[2] == '"' && content[0] == parts[0][2]
   }
     raise 'expected a double-quoted version literal'
+  end
+
+  positions = token_positions(versions.first)
+  lines = positions.map(&:first).uniq
+  line_text = lines.size == 1 ? source_lines[lines.first - 1].to_s : ""
+  unless lines.size == 1 &&
+         line_text.match?(/\A[ \t]*version[ \t]+"#{Regexp.escape(version)}"[ \t;]*(?:#[^\r\n]*)?\r?\n?\z/)
+    raise "expected a standalone single-line version declaration"
   end
 
   [version, statements.index { |statement| statement.equal?(versions.first) }]
@@ -424,9 +432,23 @@ def reachable_statement?(body, requirement)
   found
 end
 
+def method_definitions(node, name)
+  return [] unless node.is_a?(Array)
+
+  matched = (node[0] == :def && node.dig(1, 1) == name) ||
+            (node[0] == :defs && node.dig(3, 1) == name)
+  found = matched ? [node] : []
+  found.concat(node.flat_map { |child| method_definitions(child, name) })
+end
+
 def install_body(statements)
   methods = statements.select { |node| node[0] == :def && node.dig(1, 1) == "install" }
-  return [] unless methods.size == 1
+  all_installs = method_definitions(statements, "install")
+  return [] if all_installs.empty?
+
+  unless all_installs.size == 1 && methods.size == 1 && all_installs.first.equal?(methods.first)
+    raise "expected a single class-level def install"
+  end
 
   params = methods.first[2]
   params = params[1] if params[0] == :paren
@@ -534,11 +556,9 @@ def source_test_matcher?(matcher, previous)
 end
 
 def test_blocks(statements)
-  competing = statements.any? do |node|
-    (node[0] == :def && node.dig(1, 1) == "test") ||
-      (node[0] == :defs && node.dig(3, 1) == "test")
+  unless method_definitions(statements, "test").empty?
+    raise "competing test method definition is not allowed"
   end
-  raise "competing test method definition is not allowed" if competing
 
   statements.select do |node|
     next false unless node[0] == :method_add_block
@@ -670,7 +690,7 @@ begin
     verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
-  version, version_index = verify_version(statements, release_repo, source)
+  version, version_index = verify_version(statements, release_repo, source, source_lines)
   excluded = []
   verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   verify_dependency_coverage(dependencies)

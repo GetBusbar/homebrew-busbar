@@ -299,8 +299,12 @@ reject 'expected one class-level stable url followed by a literal sha256'
 sed 's@github.com/GetBusbar/busbar/archive/@github.com/example/busbar/archive/@' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected the approved GetBusbar/busbar stable source archive URL'
-ruby -pe 'sub(/^  sha256 "([0-9a-f]{64})"$/) { %{  sha256 "#{$1.upcase}"} }' \
-  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+ruby -e '
+  source = File.read(ARGV.fetch(0))
+  updated = source.sub(/^  sha256 "([0-9a-f]{64})"[ \t]*(\r?)$/) { %{  sha256 "#{$1.upcase}"#{$2}} }
+  abort "FAIL: uppercase checksum fixture did not modify #{ARGV.fetch(0)}" if updated == source
+  print updated
+' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
 
 source_archive_version() {
@@ -526,8 +530,25 @@ awk '
 reject 'possible exit in formula scope'
 sed 's/^  version "1.5.5"$/  version "1.5.5";/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+awk '
+  /^  version "1\.5\.5"$/ { print "  version \\"; print "    \"1.5.5\""; next }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'expected a standalone single-line version declaration'
+sed 's/^  version "1\.5\.5"$/  version "1.5.5"; desc "extra"/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'expected a standalone single-line version declaration'
 { cat Formula/busbar.rb; printf '\nclass Busbar\n  def install\n  end\nend\n'; } > "$tmp/Formula/busbar.rb"
 reject 'expected exactly one formula class'
+awk '
+  /^end$/ { print "  if OS.linux?\n    def install\n    end\n  end" }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'expected a single class-level def install'
+awk '
+  /^end$/ { print "  if OS.linux?\n    def test\n    end\n  end" }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'competing test method definition is not allowed'
 awk '
   /^end$/ { print "  def test\n  end" }
   { print }

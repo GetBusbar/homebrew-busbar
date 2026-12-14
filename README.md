@@ -69,3 +69,9 @@ Manual editor saves require exclusive access to the checkout. Wait for all
 `set-shas` runs to finish before saving and keep them stopped until the save
 completes. POSIX `renameat` cannot atomically compare and replace the file, so an
 uncooperating writer can still change it between the final check and the rename.
+
+If a `set-shas` process is terminated abruptly (for example by `SIGKILL` or an
+interrupt while staging an update), the existing formula remains intact and a
+temporary `.set-shas-*.tmp` file may remain in the formula directory. Once no
+`set-shas` process is running against the checkout, remove any leftover
+`.set-shas-*.tmp` files before committing or retrying.
