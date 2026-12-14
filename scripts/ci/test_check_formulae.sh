@@ -16,6 +16,10 @@ reject() {
 }
 
 sh scripts/ci/check_formulae.sh >/dev/null
+sed 's/^class Busbar </class Busbaar </' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject "expected 'class Busbar < Formula' for busbar.rb"
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
 sed 's@/GetBusbar/busbar/releases/@/GetBusbar/busbar-cli-admin/releases/@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"

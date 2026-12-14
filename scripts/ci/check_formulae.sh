@@ -13,7 +13,6 @@ command -v ruby >/dev/null || { echo "FAIL: no ruby on this host; the formulae c
 for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
   # A real parse: a formula with a syntax error fails here (`brew style`/`brew audit` still run on the maintainer's machine).
   ruby -c "$f" >/dev/null || err "$f: Ruby syntax error (ruby -c)"
-  grep -Eq '^class [A-Z][A-Za-z0-9]* < Formula$' "$f" || err "$f: missing 'class X < Formula'"
   [ "$(tail -n 1 "$f")" = "end" ] || err "$f: last line must be 'end'"
   ! grep -q 'BUSBAR_PROVIDERS' "$f" || err "$f: references retired BUSBAR_PROVIDERS env var"
 done

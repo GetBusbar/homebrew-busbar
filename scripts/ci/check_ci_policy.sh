@@ -138,7 +138,7 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,
         substr(s,n+1,1) !~ /^([[:space:]]|$|\[|\{)/) return
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
-    policy = !in_variables
+    policy = !in_variables && (parent == "job" || parent == "default")
     in_variables = in_variables || key == "variables"
     role = "other"
     if (parent == "root") {
