@@ -672,6 +672,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     let mut brace_depth = 0usize;
     let mut local_scopes = vec![BTreeSet::new()];
     let mut lexical_blocks = Vec::new();
+    let mut in_parameters = false;
+    let mut parameter_expected = false;
+    let mut parameter_bracket_depth = 0usize;
+    let mut parameter_brace_depth = 0usize;
+    let mut parameter_paren_depth = 0usize;
+    let mut data_marker = false;
     for (index, (start, raw_line)) in lines(source).enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
@@ -690,7 +696,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         }
         let continued_literal = quote.is_some() || percent.is_some() || regex_class.is_some();
         if !continued_literal && line == "__END__" {
-            return Ok((result, true));
+            data_marker = true;
+            break;
         }
         if !continued_literal && marker == Some("=begin") {
             block_comment = true;
@@ -701,7 +708,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
-        let def_header = (!continued_literal)
+        let continued_parameters = in_parameters;
+        let def_header = (!continued_literal && !continued_parameters)
             .then_some(line)
             .map(str::trim_start)
             .and_then(|code| code.strip_prefix("def"))
@@ -713,13 +721,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 .then_some(line.len() - tail.len() - 1)
         });
         let mut method_locals = BTreeSet::new();
-        let mut in_parameters = false;
-        let mut parameter_bracket_depth = 0usize;
-        let mut paren_depth = 0usize;
+        let mut paren_depth = parameter_paren_depth;
         let mut separators = Vec::new();
         let mut block_keywords = Vec::new();
         let mut has_expression_opener = false;
         let mut endless_body_start = None;
+        let mut parameter_list_end = None;
         let mut resumed_at = None;
         let mut inline_declaration = None;
         let mut version_call = false;
@@ -781,19 +788,30 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 }
             } else {
                 resumed_at.get_or_insert(i);
+                if parameter_expected && !byte.is_ascii_whitespace() && byte != b'#' {
+                    let locals = if continued_parameters {
+                        local_scopes.last_mut().unwrap()
+                    } else {
+                        &mut method_locals
+                    };
+                    locals.extend(formal_parameter(&line[i..]));
+                    parameter_expected = false;
+                }
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => {
                         paren_depth += 1;
                         if parameter_list_start == Some(i) && paren_depth == 1 {
                             in_parameters = true;
-                            method_locals.extend(formal_parameter(&line[i + 1..]));
+                            parameter_expected = true;
+                            parameter_brace_depth = brace_depth;
                         }
                     }
                     b')' => {
                         paren_depth = paren_depth.saturating_sub(1);
-                        if paren_depth == 0 {
+                        if in_parameters && paren_depth == 0 {
                             in_parameters = false;
+                            parameter_list_end = Some(i + 1);
                         }
                     }
                     b'[' if in_parameters => parameter_bracket_depth += 1,
@@ -801,9 +819,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         parameter_bracket_depth = parameter_bracket_depth.saturating_sub(1);
                     }
                     b',' if in_parameters && paren_depth == 1 && parameter_bracket_depth == 0
-                        && brace_depth == line_brace_depth =>
+                        && brace_depth == parameter_brace_depth =>
                     {
-                        method_locals.extend(formal_parameter(&line[i + 1..]));
+                        parameter_expected = true;
                     }
                     b';' if (paren_depth == 0 && brace_depth == line_brace_depth)
                         || (has_expression_opener
@@ -814,7 +832,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         separators.push(i);
                     }
                     b'=' if !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
-                        if let Some(header) = def_header.filter(|_| {
+                        if continued_parameters
+                            && parameter_list_end.is_some_and(|end| line[end..i].trim().is_empty())
+                        {
+                            endless_body_start = Some(i + 1);
+                        } else if let Some(header) = def_header.filter(|_| {
                             paren_depth == 0 && endless_body_start.is_none()
                         }) {
                             let header = &header[..i - (line.len() - header.len())];
@@ -922,6 +944,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             }
             i += 1;
         }
+        parameter_paren_depth = if in_parameters { paren_depth } else { 0 };
         if !continued_literal || resumed_at.is_some_and(|offset| offset < end) {
             let declaration_line = if continued_literal { "" } else { line };
             let code = if continued_literal {
@@ -935,6 +958,21 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 0
             });
             let events = block_events(&line[..end], body_start, &separators, &block_keywords);
+            let events = if continued_parameters && endless_body_start.is_some() {
+                let header_end = parameter_list_end.unwrap();
+                let header_separators = separators.partition_point(|&offset| offset < header_end);
+                let mut header_events = block_events(
+                    &line[..header_end],
+                    0,
+                    &separators[..header_separators],
+                    &block_keywords,
+                );
+                header_events.push(BlockEvent::Close);
+                header_events.extend(events);
+                header_events
+            } else {
+                events
+            };
             for event in &events {
                 match event {
                     BlockEvent::Open(kind) => {
@@ -984,7 +1022,16 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     if block_comment {
         return Err("unterminated Ruby block comment".to_string());
     }
-    Ok((result, false))
+    if brace_depth != 0 {
+        return Err("unclosed Ruby brace".to_string());
+    }
+    if in_parameters {
+        return Err("unclosed Ruby method parameter list".to_string());
+    }
+    if !lexical_blocks.is_empty() {
+        return Err("unclosed Ruby block".to_string());
+    }
+    Ok((result, data_marker))
 }
 
 // Ruby treats the bytes after its data marker as opaque, even in a UTF-8 formula.
@@ -1035,11 +1082,15 @@ fn closes_block(code: &str) -> bool {
 }
 
 fn platform_block(statement: &str) -> Option<BlockFrame> {
-    let (os, arch) = match statement {
-        "on_macos do" => (Some(TargetOs::Macos), None),
-        "on_linux do" => (Some(TargetOs::Linux), None),
-        "on_arm do" => (None, Some(TargetArch::Arm64)),
-        "on_intel do" => (None, Some(TargetArch::X86_64)),
+    let (name, tail) = statement.split_once([' ', '\t'])?;
+    if tail.trim_start_matches([' ', '\t']) != "do" {
+        return None;
+    }
+    let (os, arch) = match name {
+        "on_macos" => (Some(TargetOs::Macos), None),
+        "on_linux" => (Some(TargetOs::Linux), None),
+        "on_arm" => (None, Some(TargetArch::Arm64)),
+        "on_intel" => (None, Some(TargetArch::X86_64)),
         _ => return None,
     };
     Some(BlockFrame { os, arch })
@@ -1228,11 +1279,26 @@ fn has_versioned_release_path(url: &str) -> bool {
         rest.find('/').map_or("", |start| &rest[start..])
     });
     !url.split("#{version}")
-        .any(|literal| literal.contains(['#', '?', '\\']))
+        .any(|literal| {
+            literal.contains(['#', '?', '\\'])
+                || literal.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        })
         && path.rsplit_once('/').is_some_and(|(directory, _)| {
-            directory
-                .split('/')
-                .any(|part| matches!(part, "#{version}" | "v#{version}"))
+            let mut has_version = false;
+            for part in directory.split('/') {
+                // URL parsers also normalize percent-encoded dots.
+                if matches!(part, "." | "..")
+                    || (part.contains('%')
+                        && matches!(
+                            part.replace("%2e", ".").replace("%2E", ".").as_str(),
+                            "." | ".."
+                        ))
+                {
+                    return false;
+                }
+                has_version |= matches!(part, "#{version}" | "v#{version}");
+            }
+            has_version
         })
 }
 
@@ -1345,7 +1411,7 @@ fn extract_slots(
                     base_url = Some(raw_url);
                 } else if !has_versioned_release_path(raw_url) {
                     return Err(format!(
-                        "archive url '{raw_url}' must use #{{version}} in its release path"
+                        "archive url '{raw_url}' must use #{{version}} in its release path without dot-segments"
                     ));
                 }
             }
@@ -2230,6 +2296,64 @@ mod tests {
     }
 
     #[test]
+    fn rejects_dot_segments_in_direct_archive_urls_without_writing() {
+        let dir = Dir::new("direct-url-dot-segments");
+        for segment in [".", "..", "%2e", ".%2E", "%2E%2e"] {
+            let original = formula("1.5.5", &two('a', 'b')).replace(
+                &format!("#{{BASE}}/{MAC_ARM}"),
+                &format!("https://example.com/releases/v#{{version}}/{segment}/v1.5.5/{MAC_ARM}"),
+            );
+            let path = dir.write(&original);
+            let error = update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap_err();
+            assert!(error.contains("must use #{version} in its release path"), "{error}");
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn rejects_unclosed_blocks_and_braces_at_eof_and_data_marker() {
+        let dir = Dir::new("unclosed-ruby");
+        let valid = formula("1.5.5", &two('a', 'b'));
+        let unclosed_block = valid.strip_suffix("end\n").unwrap();
+        let unclosed_brace = format!("{valid}values = {{\n");
+        for (body, expected) in [
+            (unclosed_block, "unclosed Ruby block"),
+            (unclosed_brace.as_str(), "unclosed Ruby brace"),
+        ] {
+            for tail in ["", "__END__\nend\n}\n"] {
+                let original = format!("{body}{tail}");
+                let path = dir.write(&original);
+                assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
+                assert_eq!(
+                    update(&dir.0, &path, &exact_two('c', 'd'), None).unwrap_err(),
+                    expected
+                );
+                assert_eq!(fs::read_to_string(path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn updates_platform_blocks_with_horizontal_whitespace() {
+        let dir = Dir::new("platform-whitespace");
+        let spaced = |source: String| {
+            source
+                .replace("on_macos do", "on_macos  do")
+                .replace("on_arm do", "on_arm\tdo")
+                .replace("on_linux do", "on_linux \t do")
+                .replace("on_intel do", "on_intel\t\tdo")
+        };
+        let original = spaced(formula("1.5.5", &two('a', 'b')));
+        assert_eq!(verify_formula(&original).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        let path = dir.write(&original);
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            spaced(formula("1.5.6", &two('c', 'd')))
+        );
+    }
+
+    #[test]
     fn updates_version_with_an_inline_comment() {
         let dir = Dir::new("version-comment");
         let original = formula("1.5.5", &two('a', 'b'))
@@ -2860,6 +2984,30 @@ mod tests {
                     "  on_linux do",
                 ),
             )
+        };
+        let original = insert(formula("1.5.5", &two('a', 'b')));
+        assert!(is_newer(&original, "1.5.6").unwrap());
+        let path = dir.write(&original);
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            insert(formula("1.5.6", &two('c', 'd')))
+        );
+    }
+
+    #[test]
+    fn ruby_multiline_method_parameters_are_local_operands_for_division() {
+        let dir = Dir::new("ruby-multiline-parameters");
+        let insert = |source: String| {
+            let body = source.strip_suffix("end\n").unwrap();
+            let methods = concat!(
+                "  def half(\n    count\n  )\n    count /2\n  end\n",
+                "  def ratio(total, # units per group\n",
+                "    units = [\n      1, 2\n    ].size,\n",
+                "    groups = units /2\n  )\n    total /units\n    groups /2\n  end\n",
+                "  def half_again(\n    size\n  ) = size /2\n",
+            );
+            format!("{body}{methods}end\n")
         };
         let original = insert(formula("1.5.5", &two('a', 'b')));
         assert!(is_newer(&original, "1.5.6").unwrap());

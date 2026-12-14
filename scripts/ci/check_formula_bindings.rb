@@ -323,13 +323,26 @@ def source_test_matcher?(matcher, previous)
   without_token_positions(matcher) == without_token_positions(Ripper.sexp(pattern).dig(1, 0))
 end
 
-def verify_source_test(statements)
-  tests = statements.select do |node|
+def test_blocks(statements)
+  statements.select do |node|
     node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
       node.dig(1, 1, 0) == :fcall && node.dig(1, 1, 1, 1) == "test" &&
       node.dig(1, 2) == [] && node.dig(2, 0) == :do_block
   end
-  head_tests = tests.select { |node| calls_version_head?(node.dig(2, 2)) }
+end
+
+def verify_prebuilt_test(statements, binary)
+  assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/%s --version"))}
+  expected = without_token_positions(Ripper.sexp(assertion % [binary, binary]).dig(1, 0))
+  tests = test_blocks(statements)
+  valid = !tests.empty? && tests.all? do |test|
+    test.dig(2, 2, 1).any? { |node| without_token_positions(node) == expected }
+  end
+  raise "test block must assert the installed #{binary} version" unless valid
+end
+
+def verify_source_test(statements)
+  head_tests = test_blocks(statements).select { |node| calls_version_head?(node.dig(2, 2)) }
   raise "source formula test block must call version.head?" if head_tests.empty?
 
   valid = head_tests.any? do |test|
@@ -380,6 +393,7 @@ begin
   # The source formula has a single source tarball and builds on the host.
   if release_repo
     verify_install(statements, binary)
+    verify_prebuilt_test(statements, binary)
     verify_base(statements, version_index, release_repo)
     assets = []
     validated_urls = []
