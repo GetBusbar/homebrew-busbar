@@ -22,8 +22,32 @@ with_extra_test() {
   ' "$1"
 }
 
+unset BUSBAR_SHA256SUMS BUSBAR_ADMIN_SHA256SUMS BUSBAR_EXPECTED_VERSION BUSBAR_ADMIN_EXPECTED_VERSION
 sh scripts/ci/check_formulae.sh >/dev/null
-unset BUSBAR_SHA256SUMS BUSBAR_ADMIN_SHA256SUMS
+(export BUSBAR_SHA256SUMS=busbar.sums; reject 'BUSBAR_EXPECTED_VERSION is required')
+(export BUSBAR_ADMIN_SHA256SUMS=admin.sums; reject 'BUSBAR_ADMIN_EXPECTED_VERSION is required')
+
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/set-shas" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$#" -eq 6 ] && [ "$2" = --check-shas ] &&
+  [ "$3" = --checksums ] && [ "$5" = --expected-version ] || exit 1
+case "$1" in
+  Formula/busbar.rb) [ "$4" = 'busbar sums' ] && [ "$6" = 1.2.3 ] ;;
+  Formula/busbar-admin.rb) [ "$4" = 'admin sums' ] && [ "$6" = 4.5.6 ] ;;
+  *) exit 1 ;;
+esac || exit 1
+printf '%s\n' "$1" >> checksum-calls
+EOF
+chmod +x "$tmp/bin/set-shas"
+(
+  cd "$tmp"
+  PATH="$tmp/bin:$PATH" BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 \
+    BUSBAR_ADMIN_SHA256SUMS='admin sums' BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 \
+    sh "$repo/scripts/ci/check_formulae.sh"
+) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
 for formula in Formula/busbar.rb core-submission/busbar.rb; do
   sed "/shell_output/s/\"/'/g" "$formula" > "$tmp/$formula"
   case "$formula" in
@@ -172,8 +196,28 @@ ruby -pe 'sub(/^  sha256 "([0-9a-f]{64})"$/) { %{  sha256 "#{$1.upcase}"} }' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected one class-level stable url followed by a literal sha256'
 
-archive_version=$(sed -nE 's@^  url "https://github\.com/GetBusbar/busbar/archive/refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz"$@\1@p' core-submission/busbar.rb)
-[ -n "$archive_version" ] || { echo 'FAIL: could not extract source archive version' >&2; exit 1; }
+source_archive_version() {
+  ruby -rripper -e '
+    tree = Ripper.sexp(File.read(ARGV.fetch(0)))
+    formula = tree[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
+    url = formula.dig(3, 1).find { |node| node[0] == :command && node.dig(1, 1) == "url" }
+    args = url&.dig(2, 1)
+    literal = args.first if args && args.size == 1
+    content = literal[1] if literal&.first == :string_literal
+    if content && content.size == 2 && content[1][0] == :@tstring_content
+      version = content[1][1][%r{\Ahttps://github\.com/GetBusbar/busbar/archive/refs/tags/v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.tar\.gz\z}, 1]
+    end
+    abort "FAIL: could not extract source archive version" unless version
+    puts version
+  ' "$1"
+}
+
+archive_version=$(source_archive_version core-submission/busbar.rb)
+for quote in '"' "'"; do
+  printf 'class Busbar < Formula\n    url %shttps://github.com/GetBusbar/busbar/archive/refs/tags/v1.2.3.tar.gz%s\nend\n' \
+    "$quote" "$quote" > "$tmp/source-url.rb"
+  [ "$(source_archive_version "$tmp/source-url.rb")" = 1.2.3 ]
+done
 mismatch_version=9.9.9
 if [ "$archive_version" = "$mismatch_version" ]; then
   mismatch_version=0.0.0
@@ -262,6 +306,10 @@ awk '
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 sed 's/depends_on arch: :x86_64/depends_on :arch => :x86_64/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+for key in ':"arch" =>' ":'arch' =>" '"arch":' "'arch':"; do
+  sed "s/depends_on arch: :x86_64/depends_on $key :x86_64/" Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+  (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+done
 sed 's/depends_on arch: :x86_64/depends_on({ arch: :x86_64 })/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
@@ -356,7 +404,7 @@ for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.
 done
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
-mkdir "$tmp/bin"
+mkdir -p "$tmp/bin"
 real_grep=$(command -v grep)
 export real_grep
 cat > "$tmp/bin/grep" <<'EOF'

@@ -2,7 +2,8 @@
 # Check Ruby syntax, tap structure, and the archive selected by each platform block.
 # Hermetic CI checks syntax, bindings, and digest uniqueness without fetching release assets.
 # Release publishing can supply verified SHA256SUMS files inside the checkout via
-# BUSBAR_SHA256SUMS and BUSBAR_ADMIN_SHA256SUMS, with set-shas on PATH.
+# BUSBAR_SHA256SUMS and BUSBAR_ADMIN_SHA256SUMS, with the corresponding
+# *_EXPECTED_VERSION set and set-shas on PATH.
 set -eu
 fail=0
 cr=$(printf '\r')
@@ -62,11 +63,18 @@ EOF
   bumps=$(grep_allow_no_match -Fc 'bump.yml' "$f")
   [ "$bumps" -eq 0 ] || err "$f: references bump.yml"
 done
+verify_release_checksums() {
+  if [ -z "$4" ]; then
+    err "$1: $3 is required when a checksum manifest is supplied"
+  else
+    set-shas "$1" --check-shas --checksums "$2" --expected-version "$4" || err "$1: release checksum verification"
+  fi
+}
 if [ "${BUSBAR_SHA256SUMS+x}" = x ]; then
-  set-shas Formula/busbar.rb --check-shas --checksums "$BUSBAR_SHA256SUMS" || err "Formula/busbar.rb: release checksum verification"
+  verify_release_checksums Formula/busbar.rb "$BUSBAR_SHA256SUMS" BUSBAR_EXPECTED_VERSION "${BUSBAR_EXPECTED_VERSION-}"
 fi
 if [ "${BUSBAR_ADMIN_SHA256SUMS+x}" = x ]; then
-  set-shas Formula/busbar-admin.rb --check-shas --checksums "$BUSBAR_ADMIN_SHA256SUMS" || err "Formula/busbar-admin.rb: release checksum verification"
+  verify_release_checksums Formula/busbar-admin.rb "$BUSBAR_ADMIN_SHA256SUMS" BUSBAR_ADMIN_EXPECTED_VERSION "${BUSBAR_ADMIN_EXPECTED_VERSION-}"
 fi
 ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 upgrades=$(grep_allow_no_match -o 'brew upgrade[^#]*' README.md)
