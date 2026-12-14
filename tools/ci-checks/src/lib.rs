@@ -1145,7 +1145,43 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
     Ok(())
 }
 
-fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSlot>> {
+fn versioned_release_base(value: &str) -> bool {
+    let Some(repo) = value
+        .strip_suffix(".freeze")
+        .unwrap_or(value)
+        .strip_prefix("\"https://github.com/")
+        .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))
+    else {
+        return false;
+    };
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        })
+    })
+}
+
+fn has_versioned_release_path(url: &str) -> bool {
+    let path = url.split_once("://").map_or(url, |(_, rest)| {
+        rest.find('/').map_or("", |start| &rest[start..])
+    });
+    !url.split("#{version}")
+        .any(|literal| literal.contains(['#', '?', '\\']))
+        && path.rsplit_once('/').is_some_and(|(directory, _)| {
+            directory
+                .split('/')
+                .any(|part| matches!(part, "#{version}" | "v#{version}"))
+        })
+}
+
+fn extract_slots(
+    source: &str,
+    target_version: Option<&str>,
+    version_bump: bool,
+) -> Result<Vec<ShaSlot>> {
     let empty = BlockFrame {
         os: None,
         arch: None,
@@ -1156,6 +1192,9 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     let mut slots: Vec<ShaSlot> = Vec::new();
     let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
+    let mut formula_scope = None;
+    let mut release_base = None;
+    let mut base_url = None;
 
     for CodeLine {
         index: line_index,
@@ -1169,6 +1208,20 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     } in ruby_lines(source)?.0
     {
         let modeled = scopes[scope].2 && brace_depth == 0;
+        if version_bump && modeled && formula_scope == Some(scope) {
+            if let Some(value) = code
+                .strip_prefix("BASE")
+                .and_then(|tail| tail.trim_start().strip_prefix('='))
+            {
+                release_base =
+                    Some(release_base.is_none() && versioned_release_base(value.trim_start()));
+                if let Some(url) = base_url {
+                    return Err(format!(
+                        "archive url '{url}' requires a single BASE assignment"
+                    ));
+                }
+            }
+        }
         if let Some(name) = inline_declaration {
             return Err(format!(
                 "{name} declaration must be on its own line inside a modeled platform block"
@@ -1214,6 +1267,23 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                     "url declaration is outside modeled formula platform blocks".to_string()
                 );
             }
+            if version_bump {
+                if raw_url
+                    .strip_prefix("#{BASE}/")
+                    .is_some_and(|tail| !tail.contains('/'))
+                {
+                    if release_base != Some(true) {
+                        return Err(format!(
+                            "archive url '{raw_url}' requires BASE to use #{{version}} in its release path"
+                        ));
+                    }
+                    base_url = Some(raw_url);
+                } else if !has_versioned_release_path(raw_url) {
+                    return Err(format!(
+                        "archive url '{raw_url}' must use #{{version}} in its release path"
+                    ));
+                }
+            }
             pending_url = Some((asset_from_url(raw_url, target_version)?, scope));
             continue;
         }
@@ -1235,7 +1305,14 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
             match event {
-                BlockEvent::Close => scope = scopes[scope].0,
+                BlockEvent::Close => {
+                    if formula_scope == Some(scope) {
+                        formula_scope = None;
+                        release_base = None;
+                        base_url = None;
+                    }
+                    scope = scopes[scope].0;
+                }
                 BlockEvent::Open(kind) => {
                     let (frame, modeled) = match kind {
                         BlockKind::Formula => (empty, scope == 0 && brace_depth == 0),
@@ -1244,6 +1321,9 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
                     };
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
+                    if version_bump && modeled && matches!(kind, BlockKind::Formula) {
+                        formula_scope = Some(scope);
+                    }
                 }
             }
         }
@@ -1285,7 +1365,7 @@ pub fn verify_formula(source: &str) -> Result<Vec<String>> {
     if let Some(version) = target_version {
         version_tuple(version)?;
     }
-    let slots = extract_slots(source, target_version)?;
+    let slots = extract_slots(source, target_version, false)?;
     let mut unique_shas: Vec<&str> = slots.iter().map(|s| s.current_sha.as_str()).collect();
     unique_shas.sort_unstable();
     unique_shas.dedup();
@@ -1363,7 +1443,7 @@ fn update_with_temp(
         }
     }
 
-    let slots = extract_slots(&source, target_version)?;
+    let slots = extract_slots(&source, target_version, version_span.is_some())?;
 
     if let Checksums::Exact(exact_map) = checksums {
         let expected_assets: BTreeSet<&str> = slots.iter().map(|s| s.asset.as_str()).collect();
@@ -1579,7 +1659,7 @@ mod tests {
 
     fn formula(version: &str, shas: &[String]) -> String {
         format!(
-            "class Busbar < Formula\n  version \"{}\"\n\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"  \n    end\n  end\nend\n",
+            "class Busbar < Formula\n  version \"{}\"\n\n  BASE = \"https://github.com/GetBusbar/busbar/releases/download/v#{{version}}\".freeze\n\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{}\"\n      sha256 \"{}\"  \n    end\n  end\nend\n",
             version, MAC_ARM, shas[0], LINUX_INTEL, shas[1]
         )
     }
@@ -1772,7 +1852,7 @@ mod tests {
     fn interpolates_target_version_in_url_filename() {
         let dir = Dir::new("interp");
         let src = format!(
-            "class BusbarAdmin < Formula\n  version \"0.2.3\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-admin-v#{{version}}-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    depends_on arch: :x86_64 # no arm64\n    url \"#{{BASE}}/busbar-admin-v#{{version}}-x86_64-unknown-linux-gnu.tar.gz\"\n    sha256 \"{}\"\n  end\nend\n",
+            "class BusbarAdmin < Formula\n  version \"0.2.3\"\n  BASE = \"https://github.com/GetBusbar/busbar-admin/releases/download/v#{{version}}\".freeze\n\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-admin-v#{{version}}-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\n  on_linux do\n    depends_on arch: :x86_64 # no arm64\n    url \"#{{BASE}}/busbar-admin-v#{{version}}-x86_64-unknown-linux-gnu.tar.gz\"\n    sha256 \"{}\"\n  end\nend\n",
             hex('a'),
             hex('b')
         );
@@ -2015,6 +2095,49 @@ mod tests {
             formula("1.0.1", &two('c', 'd'))
         );
         assert!(dir.leftovers().is_empty());
+    }
+
+    #[test]
+    fn rejects_version_bump_with_a_hardcoded_release_base() {
+        let dir = Dir::new("hardcoded-base");
+        let original = formula("1.5.5", &two('a', 'b'))
+            .replace("/releases/download/v#{version}", "/releases/download/v1.5.5");
+        let path = dir.write(&original);
+        let file = path.to_str().unwrap();
+        let mac = pair(MAC_ARM, 'c');
+        let linux = pair(LINUX_INTEL, 'd');
+        let error = run_in(
+            &dir.0,
+            &args(&[file, &mac, &linux, "--version", "1.5.6"]),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, Failure::Error(message) if message.contains("requires BASE to use #{version}"))
+        );
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn updates_version_with_direct_archive_urls() {
+        let dir = Dir::new("direct-urls");
+        let direct_urls = |source: String| {
+            source
+                .replace(
+                    &format!("#{{BASE}}/{MAC_ARM}"),
+                    &format!("https://example.com/releases/v#{{version}}/{MAC_ARM}"),
+                )
+                .replace(
+                    &format!("#{{BASE}}/{LINUX_INTEL}"),
+                    &format!("https://example.com/releases/#{{version}}/{LINUX_INTEL}"),
+                )
+        };
+        let path = dir.write(&direct_urls(formula("1.5.5", &two('a', 'b'))));
+        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6")).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            direct_urls(formula("1.5.6", &two('c', 'd')))
+        );
     }
 
     #[test]

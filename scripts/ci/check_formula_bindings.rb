@@ -301,13 +301,31 @@ def calls_version_head?(node)
 end
 
 def verify_source_test(statements)
-  valid = statements.any? do |node|
+  tests = statements.select do |node|
     node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
       node.dig(1, 1, 0) == :fcall && node.dig(1, 1, 1, 1) == "test" &&
-      node.dig(1, 2) == [] && node.dig(2, 0) == :do_block &&
-      calls_version_head?(node.dig(2, 2))
+      node.dig(1, 2) == [] && node.dig(2, 0) == :do_block
   end
-  raise "source formula test block must call version.head?" unless valid
+  head_tests = tests.select { |node| calls_version_head?(node.dig(2, 2)) }
+  raise "source formula test block must call version.head?" if head_tests.empty?
+
+  valid = head_tests.any? do |test|
+    test.dig(2, 2, 1).any? do |node|
+      args = command(node, "assert_match")
+      next false unless args.is_a?(Array) && args.size == 2
+
+      output = args[1]
+      next false unless output[0] == :method_add_arg && output.dig(1, 0) == :fcall &&
+                        output.dig(1, 1, 1) == "shell_output" && output.dig(2, 0) == :arg_paren &&
+                        output.dig(2, 1, 0) == :args_add_block && output.dig(2, 1, 2) == false
+
+      interpolation, suffix, *extra = string_parts(output.dig(2, 1, 1))
+      extra.empty? && interpolation&.first == :string_embexpr && interpolation[1].size == 1 &&
+        interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "bin" &&
+        suffix&.first == :@tstring_content && suffix[1] == "/busbar --version"
+    end
+  end
+  raise 'source formula test block must assert_match against shell_output("#{bin}/busbar --version")' unless valid
 end
 
 path, release_repo = ARGV
