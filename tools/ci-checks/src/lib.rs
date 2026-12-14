@@ -132,6 +132,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
         line,
         code,
         brace_depth,
+        block,
         ..
     } in ruby_lines(source)?
     {
@@ -145,7 +146,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
                 formula_body = None;
             }
             depth = depth.saturating_sub(1);
-        } else if classify_block_opener(code).is_some() {
+        } else if block.is_some() {
             depth += 1;
             if formula_body.is_none() && is_formula_class(code) {
                 formula_body = Some((depth, brace_depth));
@@ -409,6 +410,7 @@ struct CodeLine<'a> {
     line: &'a str,
     code: &'a str,
     brace_depth: usize,
+    block: Option<BlockFrame>,
 }
 
 struct Heredoc<'a> {
@@ -555,6 +557,13 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
         let line_end = start + raw_line.len();
         let next_line = line_end + usize::from(line_end < source.len());
         let bytes = &source.as_bytes()[start..next_line];
+        let def_header = line
+            .trim_start()
+            .strip_prefix("def")
+            .filter(|rest| rest.starts_with([' ', '\t']));
+        let mut paren_depth = 0usize;
+        let mut separators = Vec::new();
+        let mut endless_body_start = None;
         let mut i = 0;
         while i < bytes.len() {
             let byte = bytes[i];
@@ -596,6 +605,24 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             } else {
                 match byte {
                     b'\'' | b'"' | b'`' => quote = Some(byte),
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b';' if paren_depth == 0 && brace_depth == line_brace_depth => {
+                        separators.push(i);
+                    }
+                    b'=' if paren_depth == 0 && endless_body_start.is_none() => {
+                        if let Some(header) = def_header {
+                            let header = &header[..i - (line.len() - header.len())];
+                            let method = header.split('(').next().unwrap_or("").trim();
+                            if method.split_ascii_whitespace().count() == 1
+                                && separators.is_empty()
+                                && matches!(bytes[i - 1], b' ' | b'\t' | b')')
+                                && !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~'))
+                            {
+                                endless_body_start = Some(i + 1);
+                            }
+                        }
+                    }
                     b'{' => brace_depth += 1,
                     b'}' => brace_depth = brace_depth.saturating_sub(1),
                     b'/' if regex_opener(&line[..i], &bytes[i + 1..]) => {
@@ -629,12 +656,16 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
             i += 1;
         }
         if !continued_literal {
+            let code = line[..end].trim();
+            let body_start = endless_body_start.unwrap_or(0);
+            let block = classify_block_opener(&line[..end], body_start, &separators);
             result.push(CodeLine {
                 index,
                 start,
                 line,
-                code: line[..end].trim(),
+                code,
                 brace_depth: line_brace_depth,
+                block,
             });
         }
     }
@@ -656,7 +687,19 @@ fn ruby_lines(source: &str) -> Result<Vec<CodeLine<'_>>> {
     Ok(result)
 }
 
-fn classify_block_opener(code: &str) -> Option<BlockFrame> {
+fn starts_block_keyword(code: &str) -> bool {
+    matches!(
+        code.split_ascii_whitespace().next(),
+        Some("class" | "module" | "def" | "if" | "unless" | "case" | "begin" | "while" | "until" | "for")
+    )
+}
+
+fn ends_with_do(code: &str) -> bool {
+    code.ends_with(" do") || (code.contains(" do |") && code.ends_with('|'))
+}
+
+fn classify_block_opener(line: &str, mut start: usize, separators: &[usize]) -> Option<BlockFrame> {
+    let code = line[start..].trim();
     if code == "on_macos do" {
         return Some(BlockFrame {
             os: Some(TargetOs::Macos),
@@ -681,12 +724,22 @@ fn classify_block_opener(code: &str) -> Option<BlockFrame> {
             arch: Some(TargetArch::X86_64),
         });
     }
-    let starts_keyword = matches!(
-        code.split_ascii_whitespace().next(),
-        Some("class" | "module" | "def" | "if" | "unless" | "case" | "begin" | "while" | "until" | "for")
-    );
-    let ends_do = code.ends_with(" do") || (code.contains(" do |") && code.ends_with('|'));
-    if starts_keyword || ends_do {
+    let mut open = 0usize;
+    for end in separators.iter().copied().chain(std::iter::once(line.len())) {
+        let statement = line[start..end].trim();
+        if starts_block_keyword(statement) || ends_with_do(statement) {
+            open += 1;
+        }
+        // A bare method declaration such as `def end` uses `end` as its name.
+        if statement == "end"
+            || (!statement.starts_with("def ")
+                && (statement.ends_with(" end") || statement.ends_with("\tend")))
+        {
+            open = open.saturating_sub(1);
+        }
+        start = end + 1;
+    }
+    if open > 0 {
         return Some(BlockFrame {
             os: None,
             arch: None,
@@ -738,6 +791,7 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
     }
 
     match os {
+        None => return Err(format!("archive '{asset}' has no enclosing OS constraint")),
         Some(TargetOs::Macos) if !is_macos || is_linux => {
             return Err(format!(
                 "archive '{}' does not match enclosing on_macos block",
@@ -754,6 +808,7 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
     }
 
     match arch {
+        None => return Err(format!("archive '{asset}' has no enclosing architecture constraint")),
         Some(TargetArch::Arm64) if !is_arm64 || is_x86_64 => {
             return Err(format!(
                 "archive '{}' does not match enclosing arm64 block",
@@ -780,7 +835,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
     let mut slot_scopes = Vec::new();
     let mut seen_assets: BTreeSet<String> = BTreeSet::new();
 
-    for CodeLine { index: line_index, line, code, .. } in ruby_lines(source)? {
+    for CodeLine { index: line_index, line, code, block, .. } in ruby_lines(source)? {
         if let Some(parsed) = sha_line(line) {
             let sha_offset = parsed.ok_or_else(|| {
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
@@ -824,7 +879,7 @@ fn extract_slots(source: &str, target_version: Option<&str>) -> Result<Vec<ShaSl
             frame.arch = Some(arch);
             continue;
         }
-        if let Some(frame) = classify_block_opener(code) {
+        if let Some(frame) = block {
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
             }
@@ -1170,9 +1225,7 @@ mod tests {
             fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| {
-                    n != "busbar.rb" && !(n.starts_with(".set-shas-") && n.ends_with(".lock"))
-                })
+                .filter(|n| n != "busbar.rb" && n != ".set-shas.lock")
                 .collect()
         }
     }
@@ -1373,6 +1426,33 @@ mod tests {
     }
 
     #[test]
+    fn each_archive_requires_both_platform_constraints() {
+        let source = formula("1.0.0", &two('a', 'b'));
+        let linux_archive = format!(
+            "      url \"#{{BASE}}/{LINUX_INTEL}\"\n      sha256 \"{}\"  \n",
+            hex('b')
+        );
+        let unscoped_arch = source.replace(
+            &format!("    on_intel do\n{linux_archive}    end\n"),
+            &linux_archive,
+        );
+        assert_eq!(
+            verify_formula(&unscoped_arch).unwrap_err(),
+            format!("archive '{LINUX_INTEL}' has no enclosing architecture constraint")
+        );
+
+        let intel_block = format!("    on_intel do\n{linux_archive}    end\n");
+        let unscoped_os = source.replace(
+            &format!("  on_linux do\n{intel_block}  end\n"),
+            &intel_block,
+        );
+        assert_eq!(
+            verify_formula(&unscoped_os).unwrap_err(),
+            format!("archive '{LINUX_INTEL}' has no enclosing OS constraint")
+        );
+    }
+
+    #[test]
     fn rejects_unpaired_url_or_orphan_sha256_or_duplicate_url() {
         let orphan_sha = format!(
             "class Busbar < Formula\n  version \"1.0.0\"\n  sha256 \"{}\"\nend\n",
@@ -1561,7 +1641,7 @@ mod tests {
     fn other_identifiers_starting_with_sha256_are_ignored() {
         let dir = Dir::new("ident");
         let source = format!(
-            "  version \"1.0.0\"\n  url \"#{{BASE}}/{}\"\n  sha256sum \"x\"\n  sha256 \"{}\"\n",
+            "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
             MAC_ARM,
             hex('a')
         );
@@ -1572,7 +1652,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
-                "  version \"1.0.0\"\n  url \"#{{BASE}}/{}\"\n  sha256sum \"x\"\n  sha256 \"{}\"\n",
+                "  on_macos do\n    on_arm do\n      url \"#{{BASE}}/{}\"\n      sha256sum \"x\"\n      sha256 \"{}\"\n    end\n  end\n",
                 MAC_ARM,
                 hex('b')
             )
@@ -1866,6 +1946,35 @@ mod tests {
     }
 
     #[test]
+    fn self_contained_ruby_blocks_before_the_version_preserve_formula_depth() {
+        let source = formula("1.5.5", &two('a', 'b'));
+        for statement in [
+            "def helper; true; end",
+            "def helper; if true; true; end; end",
+            "def helper = true",
+            "def self.helper(x) = x + 1",
+            "class Helper; end",
+            "module Helper; end",
+            "if true; true; end",
+            "unless false; true; end",
+            "case 1; when 1; true; end",
+            "begin; true; end",
+            "while false; true; end",
+            "until true; true; end",
+            "for x in []; true; end",
+            "def helper(x = 1)\n    version \"9.9.9\"\n  end",
+            "def helper; if true; true; end\n    version \"9.9.9\"\n  end",
+        ] {
+            let with_statement = source.replace(
+                "  version \"1.5.5\"",
+                &format!("  {statement}\n  version \"1.5.5\""),
+            );
+            assert!(is_newer(&with_statement, "1.5.6").unwrap(), "{statement}");
+            assert_eq!(verify_formula(&with_statement).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        }
+    }
+
+    #[test]
     fn ruby_regex_literals_and_division_allow_version_checks_and_updates() {
         let test_bodies = [
             "    assert_match(/can't connect/, output)\n",
@@ -2022,14 +2131,15 @@ mod tests {
     }
 
     #[test]
-    fn waiting_update_checks_the_version_after_the_lock_is_released() {
+    fn waiting_update_checks_the_version_after_the_directory_lock_is_released() {
         use std::sync::mpsc;
         use std::time::Duration;
 
         let dir = Dir::new("locked");
         let path = dir.write(&formula("1.5.5", &two('a', 'b')));
+        let other = dir.write_named("busbar-admin.rb", "");
         let handle = confine(&dir.0, &path).unwrap();
-        let lock = handle.lock().unwrap();
+        let lock = confine(&dir.0, &other).unwrap().lock().unwrap();
         let root = dir.0.clone();
         let worker_path = path.clone();
         let (contended_tx, contended_rx) = mpsc::channel();

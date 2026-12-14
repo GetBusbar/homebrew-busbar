@@ -30,7 +30,7 @@ class Busbar < Formula
   end
 
   test do
-    expected = version.head? ? "busbar " : "busbar #{version}"
+    expected = version.head? ? "busbar " : /\bbusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/
     assert_match expected, shell_output("#{bin}/busbar --version")
   end
 end
