@@ -463,6 +463,9 @@ struct CodeLine<'a> {
     events: Vec<BlockEvent>,
     inline_declaration: Option<&'static str>,
     unsupported_dependency: bool,
+    escaped_dependency: bool,
+    base_assignment: Option<&'a str>,
+    other_base_use: bool,
     version_call: bool,
     sha_call: bool,
 }
@@ -492,6 +495,7 @@ enum BlockKeyword {
 struct Heredoc<'a> {
     tag: &'a str,
     indented: bool,
+    interpolated: bool,
 }
 
 fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
@@ -511,7 +515,11 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
             .unwrap_or(rest.len());
         rest.split_at(end)
     };
-    Some((Heredoc { tag, indented }, input.len() - tail.len()))
+    let interpolated = !rest.starts_with('\'');
+    Some((
+        Heredoc { tag, indented, interpolated },
+        input.len() - tail.len(),
+    ))
 }
 
 struct PercentLiteral {
@@ -785,6 +793,46 @@ impl LocalScopes<'_> {
     }
 }
 
+fn constant_write_api(name: &str) -> bool {
+    matches!(name, "const_set" | "remove_const")
+}
+
+fn unmodeled_base_expression(expression: &str) -> bool {
+    expression.trim() != "BASE"
+        && expression
+            .split(|c| !identifier_char(c))
+            .any(|name| name == "BASE" || constant_write_api(name))
+}
+
+fn unmodeled_base_in_heredoc(body: &str) -> bool {
+    for (offset, _) in body.match_indices("#{") {
+        let backslashes = body.as_bytes()[..offset]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        if backslashes % 2 != 0 {
+            continue;
+        }
+        let tail = &body[offset + 2..];
+        match tail.find(['{', '}', '\'', '"', '`', '#']) {
+            Some(end) if tail.as_bytes()[end] == b'}' => {
+                if unmodeled_base_expression(&tail[..end]) {
+                    return true;
+                }
+            }
+            // A nested or quoted expression can contain its own closing braces.
+            _ => return unmodeled_base_expression(tail),
+        }
+    }
+    false
+}
+
+fn base_assignment_value(code: &str) -> Option<&str> {
+    let value = code.strip_prefix("BASE")?.trim_start().strip_prefix('=')?;
+    (!value.starts_with(['=', '~', '>'])).then(|| value.trim_start())
+}
+
 fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     if code.strip_prefix("url").is_some_and(|tail| {
         tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
@@ -843,12 +891,13 @@ fn setter_call(code: &str, following: &str, name: &str) -> bool {
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
 // Carry literal state across lines so their contents cannot supply declarations.
 fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
-    let mut result = Vec::new();
+    let mut result: Vec<CodeLine<'_>> = Vec::new();
     let mut quote = None;
     let mut percent: Option<PercentLiteral> = None;
     let mut regex_class = None;
     let mut block_comment = false;
     let mut heredocs: VecDeque<Heredoc<'_>> = VecDeque::new();
+    let mut heredoc_start = None;
     let mut brace_depth = 0usize;
     let mut local_scopes = LocalScopes {
         lexical: vec![BTreeSet::new()],
@@ -865,8 +914,15 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
     for (index, (start, raw_line)) in lines(source).enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
+            let body_start = *heredoc_start.get_or_insert(start);
             let candidate = if heredoc.indented { line.trim_start_matches([' ', '\t']) } else { line };
             if candidate == heredoc.tag {
+                if heredoc.interpolated {
+                    if let Some(opener) = result.last_mut() {
+                        opener.other_base_use |= unmodeled_base_in_heredoc(&source[body_start..start]);
+                    }
+                }
+                heredoc_start = None;
                 heredocs.pop_front();
             }
             continue;
@@ -915,6 +971,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let dependency = !continued_literal && dependency_tail(line.trim_start()).is_some();
         let mut dependency_brackets = 0usize;
         let mut dependency_splat = false;
+        let mut escaped_dependency = false;
+        let mut base_assignment = false;
+        let mut other_base_use = false;
         let mut separators = Vec::new();
         let mut block_keywords = Vec::new();
         let mut has_expression_opener = false;
@@ -943,6 +1002,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 let Some(end) = end.filter(|&end| body[end] == b'}') else {
                     return Err("unsupported Ruby interpolation".to_string());
                 };
+                other_base_use |= unmodeled_base_expression(&line[i + 2..i + 2 + end]);
                 i += end + 3;
                 continue;
             }
@@ -969,6 +1029,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         percent = None;
                     }
                 } else if byte == b'\\' {
+                    escaped_dependency |= dependency;
                     i += 2;
                     continue;
                 } else if byte == literal.open {
@@ -978,11 +1039,25 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 if byte == delimiter {
                     quote = None;
                 } else if byte == b'\\' {
+                    escaped_dependency |= dependency;
                     i += 2;
                     continue;
                 }
             } else {
                 resumed_at.get_or_insert(i);
+                if matches!(byte, b'B' | b'c' | b'r') && !line[..i].ends_with(identifier_char) {
+                    let name = line[i..].split(|c| !identifier_char(c)).next().unwrap_or("");
+                    if name == "BASE" {
+                        // Other uses can hide writes in Ruby syntax this lexer does not model.
+                        let allowed = !continued_literal
+                            && i == first_token
+                            && base_assignment_value(&line[i..]).is_some();
+                        base_assignment |= allowed;
+                        other_base_use |= !allowed;
+                    } else {
+                        other_base_use |= constant_write_api(name);
+                    }
+                }
                 if bare_parameter_start == Some(i) {
                     bare_parameters = true;
                     parameter_expected = true;
@@ -1326,6 +1401,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 ),
                 version_call,
                 sha_call,
+                escaped_dependency,
+                base_assignment: if base_assignment { base_assignment_value(code) } else { None },
+                other_base_use,
             });
         }
     }
@@ -1470,7 +1548,8 @@ fn block_events(
         let statement = untrimmed.trim();
         let statement_start = end - untrimmed.trim_start().len();
         let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
-        if matches!(first, "else" | "elsif") {
+        let keyword = statement.split(|c| !identifier_char(c)).next().unwrap_or("");
+        if matches!(keyword, "else" | "elsif" | "rescue" | "ensure") {
             events.push(BlockEvent::Alternate);
         }
         let mut loop_header = matches!(first, "while" | "until" | "for");
@@ -1745,7 +1824,8 @@ fn extract_slots(
     let mut formula_scope = None;
     let mut version_seen = false;
     let mut release_base = None;
-    let mut base_url = None;
+    let mut base_seen = false;
+    let mut archive_seen = false;
 
     for CodeLine {
         index: line_index,
@@ -1756,6 +1836,9 @@ fn extract_slots(
         version_call,
         inline_declaration,
         unsupported_dependency,
+        escaped_dependency,
+        base_assignment,
+        other_base_use,
         sha_call,
         ..
     } in ruby_lines(source)?.0
@@ -1764,22 +1847,25 @@ fn extract_slots(
         if unsupported_dependency {
             return Err("multiline or splatted depends_on arguments are unsupported".to_string());
         }
+        if escaped_dependency {
+            return Err("escape sequences in quoted depends_on arguments are unsupported".to_string());
+        }
+        if other_base_use
+            || base_assignment.is_some()
+                && (base_seen || !modeled || formula_scope != Some(scope) || archive_seen)
+        {
+            return Err(
+                "formula requires a single BASE assignment in the formula class body".to_string()
+            );
+        }
+        base_seen |= base_assignment.is_some();
         if bind_release_urls && modeled && formula_scope == Some(scope) {
             version_seen |= version_call && version_value(code).is_some();
-            if let Some(value) = code
-                .strip_prefix("BASE")
-                .and_then(|tail| tail.trim_start().strip_prefix('='))
-            {
+            if let Some(value) = base_assignment {
                 if !version_seen {
                     return Err("BASE must follow the class-level version declaration".to_string());
                 }
-                release_base =
-                    Some(release_base.is_none() && versioned_release_base(value.trim_start()));
-                if let Some(url) = base_url {
-                    return Err(format!(
-                        "archive url '{url}' requires a single BASE assignment"
-                    ));
-                }
+                release_base = Some(versioned_release_base(value));
             }
         }
         if let Some(name) = inline_declaration {
@@ -1818,6 +1904,7 @@ fn extract_slots(
             continue;
         }
         if let Some(parsed) = url_line(line) {
+            archive_seen = true;
             let raw_url = parsed.ok_or_else(|| "formula has a malformed url line".to_string())?;
             if pending_url.is_some() {
                 return Err("url declaration is missing a matching sha256 line".to_string());
@@ -1838,7 +1925,6 @@ fn extract_slots(
                             "archive url '{raw_url}' requires BASE to use #{{version}} in its release path"
                         ));
                     }
-                    base_url = Some(raw_url);
                 } else if !has_versioned_release_path(raw_url) {
                     return Err(format!(
                         "archive url '{raw_url}' must use #{{version}} in its release path without dot-segments"
@@ -1873,7 +1959,6 @@ fn extract_slots(
                         formula_scope = None;
                         version_seen = false;
                         release_base = None;
-                        base_url = None;
                     }
                     scope = scopes[scope].0;
                 }
@@ -1895,7 +1980,7 @@ fn extract_slots(
                                 _ => None,
                             });
                     }
-                    if bind_release_urls && modeled && matches!(kind, BlockKind::Formula) {
+                    if modeled && matches!(kind, BlockKind::Formula) {
                         formula_scope = Some(scope);
                     }
                 }
@@ -2449,6 +2534,59 @@ mod tests {
 
     fn two(a: char, b: char) -> Vec<String> {
         vec![hex(a), hex(b)]
+    }
+
+    #[test]
+    fn rejects_additional_base_writes() {
+        let original = formula("1.0.0", &two('a', 'b'));
+        for mutation in [
+            "BASE += \"/assets\"",
+            "BASE ||= \"/assets\"",
+            "BASE &&= \"/assets\"",
+            "nil; BASE = \"/assets\"",
+            "BASE, other = \"/assets\", nil",
+            "self.const_set(:BASE, \"/assets\")",
+            "::BASE = \"/assets\"",
+            "puts <<~TEXT\n    #{BASE += \"/assets\"}\n  TEXT",
+        ] {
+            let source = original.replace(".freeze\n", &format!(".freeze\n  {mutation}\n"));
+            assert!(verify_formula(&source).unwrap_err().contains("single BASE assignment"));
+            assert!(extract_slots(&source, Some("1.0.0"), true)
+                .unwrap_err()
+                .contains("single BASE assignment"));
+        }
+
+        let nested = original.replacen(
+            "    on_arm do\n",
+            "    on_arm do\n      BASE += \"/assets\"\n",
+            1,
+        );
+        assert!(verify_formula(&nested).unwrap_err().contains("single BASE assignment"));
+    }
+
+    #[test]
+    fn rejects_platform_rescue_and_ensure_clauses() {
+        let original = formula("1.0.0", &two('a', 'b'));
+        for clause in ["rescue", "ensure"] {
+            let source = original.replacen(
+                "    end\n  end",
+                &format!("    {clause}\n      raise \"boom\"\n    end\n  end"),
+                1,
+            );
+            assert!(verify_formula(&source).unwrap_err().contains("alternate branches"));
+        }
+    }
+
+    #[test]
+    fn rejects_escaped_dependency_symbols_and_strings() {
+        let original = formula("1.0.0", &two('a', 'b'));
+        for dependency in [r#":"linu\x78""#, r#":"\u006cinux""#, r#""linu\x78""#] {
+            let source = original.replace(
+                ".freeze\n",
+                &format!(".freeze\n  depends_on {dependency}\n"),
+            );
+            assert!(verify_formula(&source).unwrap_err().contains("escape sequences"));
+        }
     }
 
     fn exact_two(a: char, b: char) -> Checksums {

@@ -61,7 +61,7 @@ def literal_dependency_value?(node)
   case node[0]
   when :symbol_literal, :@int, :@float then true
   when :string_literal, :dyna_symbol
-    node[1].drop(1).all? { |part| part[0] == :@tstring_content }
+    node[1].drop(1).all? { |part| part[0] == :@tstring_content && !part[1].include?("\\") }
   when :var_ref
     node.dig(1, 0) == :@kw && %w[true false nil].include?(node.dig(1, 1))
   when :array
@@ -183,7 +183,7 @@ def platform_scope(node)
                 node.dig(2, 0) == :do_block && node.dig(2, 1).nil?
 
   platform = PLATFORMS[node.dig(1, 1, 1, 1)]
-  [platform, node.dig(2, 2, 1)] if platform
+  [platform, checked_body(node.dig(2, 2), "platform block")] if platform
 end
 
 def verify_scope(statements, version, assets, validated_urls, validated_shas, targets, supported)
@@ -311,7 +311,24 @@ def verify_version(statements, tap_formula, source)
   [version, statements.index { |statement| statement.equal?(versions.first) }]
 end
 
-def verify_base(statements, version_index, release_repo)
+def other_base_write?(node, approved_target)
+  return false unless node.is_a?(Array)
+
+  # Ripper uses these fields for write targets, including nested multiple assignment
+  # and for-loop targets. Constant reads use different node types.
+  case node[0]
+  when :var_field, :top_const_field, :const_path_field
+    return true if !node.equal?(approved_target) && node.last.is_a?(Array) && node.last.first(2) == [:@const, "BASE"]
+  when :fcall, :vcall, :command
+    return true if %w[const_set remove_const].include?(node.dig(1, 1))
+  when :call, :command_call
+    return true if %w[const_set remove_const].include?(node.dig(3, 1))
+  end
+
+  node.any? { |child| other_base_write?(child, approved_target) }
+end
+
+def verify_base(statements, tree, version_index, release_repo)
   assignments = statements.each_index.select do |i|
     node = statements[i]
     node[0] == :assign && node.dig(1, 0) == :var_field && node.dig(1, 1, 0) == :@const &&
@@ -323,6 +340,9 @@ def verify_base(statements, version_index, release_repo)
   end
   unless assignments.size == 1 && version_index < base_index && base_index < (platform_index || statements.size)
     raise "BASE must be assigned directly in the formula class body after version and before the first platform block or url"
+  end
+  if other_base_write?(tree, statements[base_index][1])
+    raise "BASE must have a single assignment without other constant writes to BASE"
   end
 
   value = statements[base_index][2]
@@ -645,7 +665,7 @@ begin
   if release_repo
     verify_install(statements, binary)
     verify_prebuilt_test(statements, binary)
-    verify_base(statements, version_index, release_repo)
+    verify_base(statements, tree, version_index, release_repo)
     assets = {}
     validated_urls = []
     validated_shas = []
