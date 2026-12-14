@@ -267,7 +267,83 @@ reject 'duplicate depends_on keyword build:'
 
 for modifier in 'if enabled' 'unless disabled'; do
   sed "/depends_on arch:/s/:x86_64.*/:x86_64 $modifier/" Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
-  reject 'architecture dependency must be a standalone declaration'
+  reject 'platform dependency must be a standalone declaration'
 done
+
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
+awk '
+  /^  on_linux do$/ { linux = 1 }
+  linux && /^    on_arm do$/ { print "    depends_on arch: :arm64"; next }
+  linux && /^    on_intel do$/ { print "  on_linux do\n    depends_on arch: :x86_64"; next }
+  linux && /^    end$/ { print "  end"; next }
+  linux && /^  end$/ { linux = 0; next }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'depends_on arm64 does not match enclosing platform target linux/x86_64'
+awk '{ print } /^  on_linux do$/ { print "    depends_on :macos" }' \
+  Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'depends_on macos does not match enclosing platform target linux/x86_64'
+sed -e 's/on_macos do/if OS.mac?/' -e 's/on_linux do/if OS.linux?/' \
+  -e 's/on_arm do/if Hardware::CPU.arm?/' -e 's/on_intel do/if Hardware::CPU.intel?/' \
+  Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
+  awk '{ print } /^  homepage / { print "  mirror(\"https://example.com/archive.tar.gz\")" }' \
+    "$formula" > "$tmp/$formula"
+  reject "$formula: mirror declarations are unsupported"
+  cp "$formula" "$tmp/$formula"
+done
+for binary in busbar busbar-admin; do
+  formula=Formula/$binary.rb
+  awk '{ print } /^  homepage / { print "  head \"https://example.com/busbar.git\"" }' \
+    "$formula" > "$tmp/$formula"
+  reject "$formula: head declarations are unsupported in prebuilt formulae"
+  cp "$formula" "$tmp/$formula"
+done
+awk '
+  /bin\.install "busbar"/ {
+    print "    cd \"wrong-dir\" do"
+    print "  " $0
+    print "    end"
+    next
+  }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'def install must call bin.install "busbar"'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+sed '/system "cargo", "install"/s/$/, "--root", "wrong-dir"/' \
+  core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'def install must call system "cargo", "install", *std_cargo_args'
+sed '/\.install "providers\.yaml"/d' core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
+reject 'def install must call (etc/"busbar").install "providers.yaml"'
+cp core-submission/busbar.rb "$tmp/core-submission/busbar.rb"
+
+for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
+  awk '{ printf "%s\r\n", $0 }' "$formula" > "$tmp/$formula"
+done
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+
+mkdir "$tmp/bin"
+real_grep=$(command -v grep)
+export real_grep
+cat > "$tmp/bin/grep" <<'EOF'
+#!/bin/sh
+case "$2" in
+  *'brew upgrade'*) printf '%s\n' 'brew upgrade busbar' 'brew upgrade busbar-admin'; exit 2 ;;
+esac
+exec "$real_grep" "$@"
+EOF
+chmod +x "$tmp/bin/grep"
+# Even correct-looking stdout must be discarded when grep fails.
+if (cd "$tmp" && PATH="$tmp/bin:$PATH" sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 ||
+    ! grep -Fq 'FAIL: grep exited with status 2' "$tmp/log"; then
+  cat "$tmp/log" >&2
+  echo 'FAIL: fixture must reject a grep operational error' >&2
+  exit 1
+fi
 
 echo "check_formulae self-test OK"

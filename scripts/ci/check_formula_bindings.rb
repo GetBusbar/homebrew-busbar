@@ -5,6 +5,11 @@ PLATFORMS = {
   "on_arm" => [nil, :arm64], "on_intel" => [nil, :x86_64]
 }.freeze
 
+PLATFORM_PREDICATES = {
+  "OS.mac?" => [:macos, nil], "OS.linux?" => [:linux, nil],
+  "Hardware::CPU.arm?" => [nil, :arm64], "Hardware::CPU.intel?" => [nil, :x86_64]
+}.to_h { |expression, platform| [Ripper.sexp(expression).dig(1, 0), platform] }.freeze
+
 def command(node, name)
   return unless node && node[0] == :command && node.dig(1, 1) == name
 
@@ -26,8 +31,17 @@ def dependency(node)
   return unless args.is_a?(Array)
 
   keys = {}
-  arch = nil
+  requirements = []
   args.each do |arg|
+    if arg.is_a?(Array)
+      os = case arg[0]
+           when :symbol_literal then arg.dig(1, 1, 1)
+           when :dyna_symbol
+             parts = arg[1].drop(1)
+             parts.first[1] if parts.size == 1 && parts.first[0] == :@tstring_content
+           end
+      requirements << [os.to_sym, nil] if %w[macos linux].include?(os)
+    end
     next unless arg.is_a?(Array) && %i[bare_assoc_hash hash].include?(arg[0])
 
     entries = arg[0] == :hash ? arg.dig(1, 1) : arg[1]
@@ -51,13 +65,17 @@ def dependency(node)
       raise "duplicate depends_on keyword #{name}:" if keys.key?(name)
 
       keys[name] = true
+      if %w[macos linux].include?(name)
+        raise "unsupported depends_on #{name} constraint"
+      end
       if name == "arch"
         arch = assoc.dig(2, 1, 1, 1) if assoc.dig(2, 0) == :symbol_literal
         raise "unsupported depends_on arch constraint" unless %w[arm64 x86_64].include?(arch)
+        requirements << [nil, arch.to_sym]
       end
     end
   end
-  arch&.to_sym
+  requirements
 end
 
 def string_parts(args)
@@ -100,16 +118,36 @@ def verify_archive(asset, os, arch)
   end
 end
 
-def verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, os = nil, arch = nil)
+def platform_scope(node)
+  if node[0] == :if && node[3].nil?
+    condition = node[1]
+    condition = condition.dig(1, 0) while condition[0] == :paren && condition[1].size == 1
+    platform = PLATFORM_PREDICATES.find do |predicate, _|
+      without_token_positions(predicate) == without_token_positions(condition)
+    end
+    return [platform.last, node[2]] if platform
+  end
+  return unless node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
+                node.dig(1, 1, 0) == :fcall && node.dig(1, 2) == [] &&
+                node.dig(2, 0) == :do_block && node.dig(2, 1).nil?
+
+  platform = PLATFORMS[node.dig(1, 1, 1, 1)]
+  [platform, node.dig(2, 2, 1)] if platform
+end
+
+def verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, targets)
   statements.each do |node|
-    if %i[if_mod unless_mod].include?(node[0]) && dependencies.key?(node[2].object_id)
-      raise "architecture dependency must be a standalone declaration in a modeled platform block"
+    Array(dependencies.delete(node.object_id)).each do |required_os, required_arch|
+      excluded = targets.find do |os, arch|
+        (required_os && os != required_os) || (required_arch && arch != required_arch)
+      end
+      if excluded
+        raise "depends_on #{required_os || required_arch} does not match enclosing platform target #{excluded.join('/')}"
+      end
     end
   end
-  constraints = ([arch] + statements.map { |node| dependencies.delete(node.object_id) }).compact.uniq
-  raise "conflicting architecture constraints" if constraints.size > 1
+  return verify_platform_children(statements, dependencies, targets) unless assets
 
-  arch = constraints.first
   pending = nil
   statements.each do |node|
     next if node == [:void_stmt]
@@ -122,10 +160,12 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, de
         raise "url is missing a following valid sha256"
       end
 
-      raise "duplicate archive URL #{pending}" if assets.include?(pending)
+      raise "duplicate archive URL #{pending}" if assets.key?(pending)
 
-      verify_archive(pending, os, arch)
-      assets << pending
+      raise "archive #{pending} has no active platform target" if targets.empty?
+
+      targets.each { |os, arch| verify_archive(pending, os, arch) }
+      assets[pending] = targets
       validated_shas << node
       pending = nil
     elsif args
@@ -133,22 +173,33 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, de
     elsif (args = command(node, "url"))
       pending = archive(args, version)
       validated_urls << node
-    elsif node[0] == :method_add_block && node.dig(1, 0) == :method_add_arg &&
-          node.dig(1, 1, 0) == :fcall && node.dig(1, 2) == [] &&
-          node.dig(2, 0) == :do_block && node.dig(2, 1).nil?
-      platform = PLATFORMS[node.dig(1, 1, 1, 1)]
-      next unless platform
-
-      block_os, block_arch = platform
-      if (os && block_os && os != block_os) || (arch && block_arch && arch != block_arch)
-        raise "conflicting platform blocks"
-      end
-
-      verify_scope(node.dig(2, 2, 1), version, assets, validated_urls, validated_shas, dependencies,
-                   block_os || os, block_arch || arch)
+    elsif (child = platform_scope(node))
+      platform, body = child
+      verify_scope(body, version, assets, validated_urls, validated_shas, dependencies,
+                   selected_targets(targets, platform))
     end
   end
   raise "url is missing a following valid sha256" if pending
+end
+
+def selected_targets(targets, platform)
+  block_os, block_arch = platform
+  targets.select { |os, arch| (!block_os || os == block_os) && (!block_arch || arch == block_arch) }
+end
+
+def verify_platform_children(statements, dependencies, targets)
+  statements.each do |node|
+    next unless (child = platform_scope(node))
+
+    platform, body = child
+    verify_scope(body, nil, nil, nil, nil, dependencies, selected_targets(targets, platform))
+  end
+end
+
+def verify_dependency_coverage(dependencies)
+  return if dependencies.empty?
+
+  raise "platform dependency must be a standalone declaration in a modeled platform block"
 end
 
 def declarations(node, name)
@@ -164,7 +215,7 @@ def declarations(node, name)
                 (name == "sha256" || self_reference?(node[1]))
             when :method_add_arg
               receiver = node[1]
-              %w[version depends_on head].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
+              %w[version depends_on head mirror].include?(name) && node.dig(2, 0) == :arg_paren && node.dig(2, 1) &&
                 ((receiver[0] == :fcall && receiver.dig(1, 1) == name) ||
                  (receiver[0] == :call && receiver.dig(3, 1) == name && self_reference?(receiver[1])))
             end
@@ -214,7 +265,7 @@ def verify_base(statements, version_index, release_repo)
   end
   base_index = assignments.first
   platform_index = statements.index do |node|
-    command(node, "url") || (node[0] == :method_add_block && %w[on_macos on_linux].include?(node.dig(1, 1, 1, 1)))
+    command(node, "url") || platform_scope(node)
   end
   unless assignments.size == 1 && version_index < base_index && base_index < (platform_index || statements.size)
     raise "BASE must be assigned directly in the formula class body after version and before the first platform block or url"
@@ -304,18 +355,10 @@ def install_body(statements)
 end
 
 def verify_install(statements, binary)
-  calls = install_body(statements).flat_map do |node|
-    if node.is_a?(Array) && node[0] == :method_add_block &&
-       command(node[1], "cd") && node.dig(2, 0) == :do_block
-      [node[1], *node.dig(2, 2, 1)]
-    else
-      [node]
-    end
-  end
-  valid = reachable_statement?(calls, "bin.install") do |node|
+  valid = reachable_statement?(install_body(statements), "bin.install") do |node|
     next false unless node.is_a?(Array) && node[0] == :command_call && node.dig(1, 0) == :vcall &&
                       node.dig(1, 1, 1) == "bin" && node.dig(2, 1) == "." &&
-                      node.dig(3, 1) == "install"
+                      node.dig(3, 1) == "install" && node.dig(4, 2) == false
 
     parts = string_parts(node.dig(4, 1))
     parts.size == 1 && parts[0][0] == :@tstring_content && parts[0][1] == binary
@@ -325,9 +368,11 @@ end
 
 def verify_source_install(statements)
   body = install_body(statements)
+  cargo_index = nil
   valid = reachable_statement?(body, 'system "cargo", "install"') do |node, index|
     args = command(node, "system")
-    next false unless args.is_a?(Array) && args[0] == :args_add_star &&
+    next false unless node.dig(2, 2) == false && args.is_a?(Array) &&
+                      args[0] == :args_add_star && args.size == 3 &&
                       args[1].is_a?(Array) && args[1].size == 2
 
     first = string_parts([args[1][0]])
@@ -342,9 +387,17 @@ def verify_source_install(statements)
     unless selected_crate_path?(splat, previous)
       raise "std_cargo_args must use the crate path selected from dist/default and crates/busbar"
     end
+    cargo_index = index
     true
   end
   raise "def install must call system \"cargo\", \"install\", *std_cargo_args(...)" unless valid
+
+  catalog = '(etc/"busbar").install "providers.yaml"'
+  expected = without_token_positions(Ripper.sexp(catalog).dig(1, 0))
+  valid = reachable_statement?(body.drop(cargo_index + 1), "provider catalog install") do |node|
+    without_token_positions(node) == expected
+  end
+  raise "def install must call #{catalog}" unless valid
 end
 
 def selected_crate_path?(args, assignment)
@@ -496,10 +549,17 @@ begin
     raise "expected 'class #{expected_class} < Formula' for #{File.basename(path)}"
   end
 
+  raise "mirror declarations are unsupported" unless declarations(tree, "mirror").empty?
+  if release_repo && !declarations(tree, "head").empty?
+    raise "head declarations are unsupported in prebuilt formulae"
+  end
+
+  targets = [[:macos, :arm64], [:macos, :x86_64], [:linux, :x86_64]]
+  targets << [:linux, :arm64] unless release_repo && binary == "busbar-admin"
   dependencies = {}
   declarations(tree, "depends_on").each do |node|
-    arch = dependency(node)
-    dependencies[node.object_id] = arch if arch
+    requirements = dependency(node)
+    dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
   version, version_index = verify_version(statements, release_repo, source)
   # The source formula has a single source tarball and builds on the host.
@@ -507,11 +567,11 @@ begin
     verify_install(statements, binary)
     verify_prebuilt_test(statements, binary)
     verify_base(statements, version_index, release_repo)
-    assets = []
+    assets = {}
     validated_urls = []
     validated_shas = []
-    verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies)
-    raise "architecture dependency must be a standalone declaration in a modeled platform block" unless dependencies.empty?
+    verify_scope(statements, version, assets, validated_urls, validated_shas, dependencies, targets)
+    verify_dependency_coverage(dependencies)
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end
@@ -523,8 +583,10 @@ begin
     expected << "aarch64-unknown-linux-gnu" if binary == "busbar"
     stem = binary == "busbar-admin" ? "#{binary}-v#{version}" : binary
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
-    raise "incorrect platform archive set" unless assets.sort == expected.sort
+    raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == targets.sort
   else
+    verify_scope(statements, nil, nil, nil, nil, dependencies, targets)
+    verify_dependency_coverage(dependencies)
     verify_source_archive(statements, tree, version)
     verify_source_head(statements, tree)
     verify_source_build_dependency(statements)
