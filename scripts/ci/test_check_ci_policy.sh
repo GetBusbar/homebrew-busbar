@@ -161,6 +161,11 @@ reject 'unprotected runner class: native' <<'YAML'
 job:
   "tags": ["good", "native"]
 YAML
+reject 'unsupported variable in runner tag: ${T}' <<'YAML'
+job:
+  timeout: 3h
+  tags: ["${T}"]
+YAML
 reject 'unprotected runner class: native' <<'YAML'
 job:
   'tags':

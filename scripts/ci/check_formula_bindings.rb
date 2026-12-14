@@ -114,28 +114,87 @@ def verify_scope(statements, version, assets, validated_urls, os = nil, arch = n
   raise "url is missing a following valid sha256" if pending
 end
 
-def url_declarations(node)
+def declarations(node, name)
   return [] unless node.is_a?(Array)
 
   case node[0]
-  when :command, :fcall, :vcall
-    return [node] if node.dig(1, 1) == "url"
-  when :command_call, :call
-    return [node] if node.dig(1, 1, 1) == "self" && node.dig(3, 1) == "url"
+  when :command
+    return [node] if node.dig(1, 1) == name
+  when :command_call
+    return [node] if node.dig(1, 1, 1) == "self" && node.dig(3, 1) == name
+  when :method_add_arg
+    receiver = node[1]
+    if name != "url" && node.dig(2, 0) == :arg_paren && node.dig(2, 1)
+      return [node] if receiver[0] == :fcall && receiver.dig(1, 1) == name
+      return [node] if receiver[0] == :call && receiver.dig(1, 1, 1) == "self" && receiver.dig(3, 1) == name
+    end
+  when :fcall, :vcall
+    return [node] if name == "url" && node.dig(1, 1) == name
+  when :call
+    return [node] if name == "url" && node.dig(1, 1, 1) == "self" && node.dig(3, 1) == name
   end
-  node.flat_map { |child| url_declarations(child) }
+  node.flat_map { |child| declarations(child, name) }
 end
 
-def verify_version(statements, version)
-  declarations = statements.select do |node|
-    case node[0]
-    when :command, :vcall then node.dig(1, 1) == "version"
-    when :method_add_arg then node.dig(1, 0) == :fcall && node.dig(1, 1, 1) == "version"
-    end
+def verify_version(statements, tap_formula)
+  versions = declarations(statements, "version")
+  unless versions.all? { |node| statements.any? { |statement| statement.equal?(node) } }
+    raise "nested version declaration in the formula class body"
   end
-  parts = declarations.size == 1 ? string_parts(command(declarations.first, "version")) : []
-  unless parts.size == 1 && parts[0][0] == :@tstring_content && parts[0][1] == version
-    raise "expected one literal release version in the formula class body"
+  return if !tap_formula && versions.empty?
+
+  unless versions.size == 1
+    raise "expected exactly one version declaration, got #{versions.size}"
+  end
+
+  parts = string_parts(command(versions.first, "version"))
+  version = parts[0][1] if parts.size == 1 && parts[0][0] == :@tstring_content
+  unless version && version.bytesize <= 128 && version.match?(/\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z/)
+    raise "expected a stable release version MAJOR.MINOR.PATCH of at most 128 bytes"
+  end
+
+  [version, statements.index { |statement| statement.equal?(versions.first) }]
+end
+
+def verify_base(statements, version_index, release_repo)
+  assignments = statements.each_index.select do |i|
+    node = statements[i]
+    node[0] == :assign && node.dig(1, 0) == :var_field && node.dig(1, 1, 0) == :@const &&
+      node.dig(1, 1, 1) == "BASE"
+  end
+  base_index = assignments.first
+  platform_index = statements.index do |node|
+    command(node, "url") || (node[0] == :method_add_block && %w[on_macos on_linux].include?(node.dig(1, 1, 1, 1)))
+  end
+  unless assignments.size == 1 && version_index < base_index && base_index < (platform_index || statements.size)
+    raise "BASE must be assigned directly in the formula class body after version and before the first platform block or url"
+  end
+
+  value = statements[base_index][2]
+  if value[0] == :call && value.dig(2, 1) == "." && value.dig(3, 1) == "freeze"
+    value = value[1]
+  end
+  parts = string_parts([value])
+  prefix, interpolation = parts
+  unless parts.size == 2 && prefix[0] == :@tstring_content &&
+         prefix[1] == "https://github.com/#{release_repo}/releases/download/v" &&
+         interpolation[0] == :string_embexpr && interpolation[1].size == 1 &&
+         interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "version"
+    raise "BASE must reference the approved GitHub release URL"
+  end
+end
+
+def verify_source_archive(statements)
+  urls = declarations(statements, "url")
+  index = statements.index { |node| node.equal?(urls.first) }
+  url = index && string_parts(command(statements[index], "url"))
+  following = index && statements.drop(index + 1).find { |node| node != [:void_stmt] }
+  sha = string_parts(command(following, "sha256"))
+  stable_shas = declarations(statements, "sha256")
+  unless urls.size == 1 && url && url.size == 1 && url[0][0] == :@tstring_content &&
+         stable_shas.size == 1 && stable_shas.first.equal?(following) &&
+         sha.size == 1 && sha[0][0] == :@tstring_content && sha[0][1].match?(/\A[0-9a-f]{64}\z/i)
+    raise "expected one class-level stable url followed by a literal sha256"
   end
 end
 
@@ -180,7 +239,7 @@ def verify_source_install(statements)
   raise "def install must call system \"cargo\", \"install\", *std_cargo_args(...)" unless valid
 end
 
-path, version = ARGV
+path, release_repo = ARGV
 begin
   tree = Ripper.sexp(File.read(path))
   raise "could not parse Ruby" unless tree
@@ -196,14 +255,15 @@ begin
     raise "expected 'class #{expected_class} < Formula' for #{File.basename(path)}"
   end
 
+  version, version_index = verify_version(statements, release_repo)
   # The source formula has a single source tarball and builds on the host.
   if version
     verify_install(statements, binary)
-    verify_version(statements, version)
+    verify_base(statements, version_index, release_repo)
     assets = []
     validated_urls = []
     verify_scope(statements, version, assets, validated_urls)
-    unless url_declarations(tree).map(&:object_id).sort == validated_urls.map(&:object_id).sort
+    unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end
 
@@ -213,6 +273,7 @@ begin
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
     raise "incorrect platform archive set" unless assets.sort == expected.sort
   else
+    verify_source_archive(statements)
     verify_source_install(statements)
   end
 rescue RuntimeError, SystemCallError => e

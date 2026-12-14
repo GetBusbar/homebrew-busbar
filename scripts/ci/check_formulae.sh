@@ -21,10 +21,6 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
     Formula/busbar.rb) release_repo=GetBusbar/busbar ;;
     Formula/busbar-admin.rb) release_repo=GetBusbar/busbar-cli-admin ;;
   esac
-  n=$(count '^  version([[:space:]]|$)' "$f")
-  [ "$n" -eq 1 ] || err "$f: expected exactly one version line, got $n"
-  version=$(LC_ALL=C sed -nE 's/^  version "((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))"$/\1/p' "$f")
-  [ -n "$version" ] && [ "${#version}" -le 128 ] || err "$f: expected a stable release version MAJOR.MINOR.PATCH of at most 128 bytes"
   urls=$(count '^[[:space:]]*url ' "$f")
   shas=$(count '^[[:space:]]*sha256 ' "$f")
   good=$(count '^[[:space:]]*sha256 "[0-9a-f]{64}"$' "$f")
@@ -38,11 +34,11 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb; do
   [ "$bad" -eq 0 ] || err "$f: url not under #{BASE}"
   hard=$(count '^[[:space:]]*url .*[0-9]+\.[0-9]+\.[0-9]+' "$f")
   [ "$hard" -eq 0 ] || err "$f: hard-coded release in url"
-  ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$version" || err "$f: tap formula bindings"
+  ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$release_repo" || err "$f: tap formula bindings"
   ! grep -q 'bump.yml' "$f" || err "$f: references bump.yml"
 done
 grep -q 'depends_on arch: :x86_64' Formula/busbar-admin.rb || err "busbar-admin: linux arm guard missing"
-ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: install binding"
+ruby "$(dirname "$0")/check_formula_bindings.rb" core-submission/busbar.rb || err "core-submission/busbar.rb: source formula bindings"
 grep -q 'version.head?' core-submission/busbar.rb || err "core-submission test block must accept head builds"
 u=$(grep -o 'brew upgrade[^#]*' README.md | awk '{print $3}' | sort | tr '\n' ' ')
 [ "$u" = "busbar busbar-admin " ] || err "README brew upgrade targets: '$u'"
