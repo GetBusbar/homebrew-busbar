@@ -526,7 +526,12 @@ awk '
 reject 'possible exit in formula scope'
 sed 's/^  version "1.5.5"$/  version "1.5.5";/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+{ cat Formula/busbar.rb; printf '\nclass Busbar\n  def install\n  end\nend\n'; } > "$tmp/Formula/busbar.rb"
+reject 'expected exactly one formula class'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+sed 's/depends_on arch: :x86_64/depends_on arch: :x86_64;/' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
 sed '/system "cargo", "install"/s/$/, "--root", "wrong-dir"/' \
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"

@@ -1365,17 +1365,18 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             local_scopes.lexical.push(locals);
                         }
                     }
-                    BlockEvent::Close => {
-                        match local_scopes.blocks.pop() {
-                            Some(LocalBlock::Lexical(_)) => {
-                                local_scopes.lexical.pop();
-                            }
-                            Some(LocalBlock::Closure(opener)) => {
-                                local_scopes.parameters.remove(&opener);
-                            }
-                            _ => {}
+                    BlockEvent::Close => match local_scopes.blocks.pop() {
+                        Some(LocalBlock::Lexical(_)) => {
+                            local_scopes.lexical.pop();
                         }
-                    }
+                        Some(LocalBlock::Closure(opener)) => {
+                            local_scopes.parameters.remove(&opener);
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Err("unexpected end without matching block".to_string());
+                        }
+                    },
                 }
             }
             result.push(CodeLine {
@@ -1604,7 +1605,7 @@ fn dependency_tail(code: &str) -> Option<&str> {
     let code = code.strip_prefix("self.").unwrap_or(code);
     let tail = code.strip_prefix("depends_on")?;
     (tail.is_empty() || tail.starts_with([' ', '\t', '(', '#', '\\']))
-        .then(|| tail.trim_start())
+        .then(|| tail.trim_start().trim_end_matches([' ', '\t', ';']))
 }
 
 fn depends_on_os(code: &str) -> Option<Result<TargetOs>> {
@@ -2323,7 +2324,7 @@ fn update_with_temp(
         .map(String::as_str)
         .eq(current.iter().copied())
     {
-        return formula.sync_parent();
+        return formula.sync_parent(false);
     }
 
     let mut next_slot = slots.iter().zip(resolved.iter()).peekable();
@@ -4818,6 +4819,32 @@ mod tests {
                 "--checksums=--release.sums",
                 "--expected-version=1.5.5",
                 "--release-tag=v1.5.5",
+            ],
+        )
+        .unwrap();
+
+        let extra_end = format!("{source}\nend\n");
+        assert!(verify_formula(&extra_end)
+            .unwrap_err()
+            .contains("unexpected end without matching block"));
+
+        let admin_src = include_str!("../tests/golden/3673c1f/after.rb")
+            .replacen("depends_on arch: :x86_64", "depends_on arch: :x86_64;", 1);
+        verify_formula(&admin_src).unwrap();
+        let admin_path = dir.0.join("busbar-admin.rb");
+        fs::write(&admin_path, &admin_src).unwrap();
+        let (_, admin_manifest) = include_str!("../tests/golden/3673c1f/inputs.txt")
+            .split_once('\n')
+            .unwrap();
+        fs::write(dir.0.join("admin.sums"), admin_manifest).unwrap();
+        run_in_os(
+            &dir.0,
+            &[
+                "busbar-admin.rb",
+                "--check-shas",
+                "--checksums=admin.sums",
+                "--expected-version=0.2.4",
+                "--release-tag=v0.2.4",
             ],
         )
         .unwrap();
