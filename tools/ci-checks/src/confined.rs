@@ -83,6 +83,26 @@ fn open_at(directory: &File, name: &CStr, flags: c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn rename_at(directory: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+    // SAFETY: `directory` is an open directory descriptor and `from` / `to`
+    // are valid NUL-terminated single-component C strings for the call duration.
+    let rc = unsafe { renameat(directory.as_raw_fd(), from.as_ptr(), directory.as_raw_fd(), to.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: `directory` is an open directory descriptor and `name` is a valid
+    // NUL-terminated single-component C string for the call duration.
+    let rc = unsafe { unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn component_name(component: &std::ffi::OsStr) -> io::Result<CString> {
     CString::new(component.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component"))
@@ -226,7 +246,6 @@ impl Confined {
                 Err(e) => return Err(io(e)),
             }
         };
-        let dir = self.parent.as_raw_fd();
         let result = (|| {
             out.write_all(contents).map_err(io)?;
             out.flush().map_err(io)?;
@@ -253,15 +272,12 @@ impl Confined {
             // POSIX renameat cannot combine the checks above with replacement.
             // Manual saves require exclusive checkout access while set-shas is idle.
             // Both NUL-terminated names are relative to the same retained directory.
-            if unsafe { renameat(dir, name.as_ptr(), dir, self.name.as_ptr()) } != 0 {
-                return Err(io(std::io::Error::last_os_error()));
-            }
+            rename_at(&self.parent, &name, &self.name).map_err(io)?;
             Ok(())
         })();
         if let Err(original) = result {
             // This invocation created the temporary file.
-            if unsafe { unlinkat(dir, name.as_ptr(), 0) } != 0 {
-                let cleanup = io::Error::last_os_error();
+            if let Err(cleanup) = unlink_at(&self.parent, &name) {
                 if cleanup.kind() != io::ErrorKind::NotFound {
                     return Err(format!(
                         "{original}; failed to remove staging file {name:?}: {cleanup}"
