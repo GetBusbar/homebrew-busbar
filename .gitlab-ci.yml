@@ -78,7 +78,7 @@ mirror:
   stage: check
   tags: [native-protected]
   timeout: 6h
-  needs: []
+  needs: [formula-checks, ci-checks, ci-pool-tags]
   cache: []
   resource_group: github-mirror
   rules:
