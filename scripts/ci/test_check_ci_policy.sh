@@ -343,9 +343,29 @@ mirror:
     'linux-protected']
   timeout: 6h
 YAML
+reject 'unprotected runner class: native' <<'YAML'
+build:linux: {script: [make], tags: [native], timeout: 3h}
+YAML
+reject timeout <<'YAML'
+build:linux: {script: [make], tags: [native-protected], timeout: 1h}
+YAML
+reject 'unprotected runner class: native' <<'YAML'
+build:linux:
+  tags: [native]
+  timeout: 3h
+YAML
+reject 'job build:linux requires an explicit or inherited timeout' <<'YAML'
+build:linux:
+  script: make
+YAML
+reject 'unparseable top-level mapping' <<'YAML'
+build:linux:tags:native
+YAML
 sh "$checker" /dev/stdin <<'YAML'
 .template:
   script: echo ok
 job: {timeout: 3h}
+build:linux: {tags: ["native${BUSBAR_POOL_SUFFIX}"], timeout: 3h}
+"quoted:key": {"timeout":3h}
 YAML
 echo "check_ci_policy self-test OK"
