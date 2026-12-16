@@ -23,10 +23,10 @@ function timeout(value, indent,    first,hours) {
         fail("timeout must be written in hours and be at least 3h")
 }
 function tag(value) {
-    if (index(value, "$") && value !~ /^[A-Za-z0-9_-]+\$\{BUSBAR_POOL_SUFFIX\}$/)
+    if (index(value, "$"))
         fail("unsupported variable in runner tag: " value)
-    if (value ~ /^(native|nix|linux|x86)$/)
-        fail("unprotected runner class: " value)
+    if (value ~ /-protected$/)
+        fail("retired protected runner class: " value)
 }
 # Read one quoted token, honoring YAML single-quote doubling and double-quote escapes.
 function quoted(s,    q,i,c,nextc,n,j,digits,num) {
