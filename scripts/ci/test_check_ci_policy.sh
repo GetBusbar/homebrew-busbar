@@ -178,9 +178,9 @@ reject 'explicit YAML tags are not allowed on timeout' <<'YAML'
 job:
   !!str timeout: 30m
 YAML
-reject 'unprotected runner class: native' <<'YAML'
+reject 'retired protected runner class: native-protected' <<'YAML'
 job:
-  &a tags: [native]
+  &a tags: [native-protected]
 YAML
 reject 'explicit YAML tags are not allowed on tags' <<'YAML'
 job:
@@ -195,48 +195,53 @@ job:
 YAML
 reject 'explicit YAML tags are not allowed on tags' <<'YAML'
 job:
-  tags: !!seq [native-protected]
+  tags: !!seq [native]
 YAML
 reject 'explicit YAML tags are not allowed on runner tags' <<'YAML'
 job:
-  tags: [!!str native-protected]
+  tags: [!!str native]
 YAML
 reject 'explicit YAML tags are not allowed on runner tags' <<'YAML'
 job:
   tags:
-    - &a !!str native-protected
+    - &a !!str native
 YAML
-reject 'unprotected runner class: native' <<'YAML'
+reject 'retired protected runner class: native-protected' <<'YAML'
 job:
-  "tags": ["good", "native"]
+  "tags": ["good", "native-protected"]
 YAML
 reject 'unsupported variable in runner tag: ${T}' <<'YAML'
 job:
   timeout: 3h
   tags: ["${T}"]
 YAML
-reject 'unprotected runner class: native' <<'YAML'
+reject 'unsupported variable in runner tag: native${BUSBAR_POOL_SUFFIX}' <<'YAML'
+job:
+  timeout: 3h
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
 job:
   'tags':
-    - "native"
+    - "native-protected"
 YAML
-reject 'unprotected runner class: nix' <<'YAML'
+reject 'retired protected runner class: nix-protected' <<'YAML'
 job:
-  tags: &classes [linux-protected, 'nix']
+  tags: &classes [linux, 'nix-protected']
 YAML
-reject 'unprotected runner class: linux' <<'YAML'
+reject 'retired protected runner class: linux-protected' <<'YAML'
 job:
   tags:
-    [native-protected, # comment
-     linux]
+    [native, # comment
+     linux-protected]
 YAML
-reject 'unprotected runner class: x86' <<'YAML'
-job: {timeout: "3 hours", tags: ["x\x38\u0036"]}
+reject 'retired protected runner class: x86-protected' <<'YAML'
+job: {timeout: "3 hours", tags: ["x\x38\u0036-protected"]}
 YAML
-reject 'unprotected runner class: native' <<'YAML'
+reject 'retired protected runner class: native-protected' <<'YAML'
 job: {
   "timeout":"3 hours",
-  "tags":["native"]
+  "tags":["native-protected"]
 }
 YAML
 reject 'multiline quoted scalars are not allowed in runner tags/timeout' <<'YAML'
@@ -274,11 +279,9 @@ default:
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true"'
-      variables:
-        BUSBAR_POOL_SUFFIX: "-protected"
 native-job:
   timeout: '03h'
-  tags: &ordinary ["native${BUSBAR_POOL_SUFFIX}", "nix${BUSBAR_POOL_SUFFIX}"]
+  tags: &ordinary ["native", "nix"]
   variables:
     timeout: "30s"
     tags: "native"
@@ -339,19 +342,19 @@ multiline-flow: {
 }
 explicit-override: {inherit: {default: false}, timeout: 4h}
 mirror:
-  tags: ["native-protected",
-    'linux-protected']
+  tags: ["native",
+    'linux']
   timeout: 6h
 YAML
-reject 'unprotected runner class: native' <<'YAML'
-build:linux: {script: [make], tags: [native], timeout: 3h}
+reject 'retired protected runner class: native-protected' <<'YAML'
+build:linux: {script: [make], tags: [native-protected], timeout: 3h}
 YAML
 reject timeout <<'YAML'
-build:linux: {script: [make], tags: [native-protected], timeout: 1h}
+build:linux: {script: [make], tags: [native], timeout: 1h}
 YAML
-reject 'unprotected runner class: native' <<'YAML'
+reject 'retired protected runner class: native-protected' <<'YAML'
 build:linux:
-  tags: [native]
+  tags: [native-protected]
   timeout: 3h
 YAML
 reject 'job build:linux requires an explicit or inherited timeout' <<'YAML'
@@ -365,7 +368,7 @@ sh "$checker" /dev/stdin <<'YAML'
 .template:
   script: echo ok
 job: {timeout: 3h}
-build:linux: {tags: ["native${BUSBAR_POOL_SUFFIX}"], timeout: 3h}
+build:linux: {tags: ["native"], timeout: 3h}
 "quoted:key": {"timeout":3h}
 YAML
 echo "check_ci_policy self-test OK"
