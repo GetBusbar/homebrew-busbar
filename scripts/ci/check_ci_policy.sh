@@ -122,6 +122,21 @@ function delimiter(s, choices,    i,c,n) {
     }
     return 0
 }
+# Find the key/value separator: the first unquoted ":" followed by whitespace,
+# end of line, or a flow collection. A ":" inside a plain key such as
+# build:linux belongs to the key. In flow context a quoted key may be followed
+# directly by ":".
+function separator(s, in_flow,    first,off,n,c) {
+    first = substr(s,1,1)
+    off = 0
+    while ((n = delimiter(substr(s,off+1), ":"))) {
+        off += n
+        if (in_flow && (first == sq || first == dq) && off == quoted(s) + 1) return off
+        c = substr(s,off+1,1)
+        if (c == "" || c ~ /^([[:space:]]|\[|\{)$/) return off
+    }
+    return 0
+}
 function explicit_mapping(s) {
     if (s !~ /^[?:]([[:space:]]|$)/) return 0
     fail("explicit YAML mapping syntax is not allowed")
@@ -132,15 +147,16 @@ function block_parent(indent) {
     while (block_depth && block_key_indent[block_depth] >= indent) block_depth--
     return block_role[block_depth]
 }
-function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,first,key_tagged,policy,role) {
+function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_tagged,policy,role) {
     s = properties(s)
     if (explicit_mapping(s)) return
     key_tagged = tagged
-    n = delimiter(s, ":")
-    if (!n) return
-    first = substr(s,1,1)
-    if (!(in_flow && (first == sq || first == dq)) &&
-        substr(s,n+1,1) !~ /^([[:space:]]|$|\[|\{)/) return
+    n = separator(s, in_flow)
+    if (!n) {
+        if (parent == "root" && !in_flow && delimiter(s, ":"))
+            fail("unparseable top-level mapping: " s)
+        return
+    }
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
     policy = !in_variables && (parent == "job" || parent == "default")
@@ -339,7 +355,7 @@ function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
             map_value[level] = 1
         } else if (c == "{" && !map_depth[level]) {
             entry = trim(map_entry[level] substr(s,start,i-start+1))
-            n = delimiter(entry, ":")
+            n = separator(entry, 1)
             if (n && properties(trim(substr(entry,n+1))) == "{") {
                 mapping(entry, 0, 1, map_variables[level], map_parent[level])
                 if (flow_level > level) {
