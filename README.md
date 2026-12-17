@@ -43,12 +43,14 @@ There is no Linux arm64 build of `busbar-admin`.
 
 ## Verifying provenance
 
-For Busbar 1.6.0+ releases, verify the signed `SHA256SUMS` bundle with `cosign` and check the downloaded archive against it:
+For Busbar 1.6.0+ releases, download the release `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and `busbar.pub` signing key from the release page, verify the signed `SHA256SUMS` bundle with `cosign`, and compare Homebrew's cached archive against the matching entry in `SHA256SUMS`:
 
 ```sh
 brew fetch GetBusbar/busbar/busbar
 cosign verify-blob --key busbar.pub --bundle SHA256SUMS.sigstore.json SHA256SUMS
-shasum -a 256 -c --ignore-missing SHA256SUMS
+archive="$(brew --cache GetBusbar/busbar/busbar)"
+actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+grep -F "$actual" SHA256SUMS
 ```
 
 For the 1.5.5 release currently pinned in the tap, you can verify its GitHub build attestation:
