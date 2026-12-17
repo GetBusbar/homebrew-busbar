@@ -4324,7 +4324,7 @@ mod tests {
 
     #[test]
     fn cli_refuses_paths_outside_the_working_directory() {
-        let dir = Dir::new("outside");
+        let dir = Dir::new("confined-target");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
         let file = path.to_str().unwrap();
         let p1 = pair(MAC_ARM, 'c');
@@ -4341,7 +4341,7 @@ mod tests {
         .unwrap_err();
         match err {
             Failure::Error(msg) => assert!(
-                msg.contains("outside the working directory") || msg.contains("outside"),
+                msg.contains("path resolves outside the working directory"),
                 "expected working-directory confinement error, got: {msg}"
             ),
             other => panic!("expected Failure::Error, got {other:?}"),
@@ -5911,6 +5911,33 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_duplicate_explicit_asset_pairs_without_writing() {
+        let dir = Dir::new("duplicate-explicit-pairs");
+        let original = formula("1.5.5", &two('a', 'b'));
+        let path = dir.write(&original);
+        let p1 = pair(MAC_ARM, 'c');
+        let p2 = pair(MAC_ARM, 'e');
+        let p3 = pair(LINUX_INTEL, 'd');
+        assert!(matches!(
+            run_in(
+                &dir.0,
+                &args(&[
+                    "busbar.rb",
+                    "--version",
+                    "1.5.6",
+                    "--release-tag",
+                    "v1.5.6",
+                    &p1,
+                    &p2,
+                    &p3,
+                ]),
+            ),
+            Err(Failure::Error(message)) if message.contains("duplicate archive entry")
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
     fn cli_rejects_oversized_formula_and_manifest_before_parsing() {
         let dir = Dir::new("limits");
         let path = dir.write("invalid formula");
@@ -6109,6 +6136,54 @@ mod tests {
         assert!(
             matches!(err, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
             "unexpected error: {err:?}"
+        );
+
+        let direct_evil_busbar = busbar_src.replacen(
+            "#{BASE}/busbar-aarch64-apple-darwin.tar.gz",
+            "https://github.com/evil/busbar/releases/download/v#{version}/busbar-aarch64-apple-darwin.tar.gz",
+            1,
+        );
+        assert_ne!(direct_evil_busbar, busbar_src);
+        let direct_path = dir.0.join("Formula/busbar.rb");
+        fs::write(&direct_path, &direct_evil_busbar).unwrap();
+        let err_check = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                "--check-shas",
+                "--checksums=busbar.sums",
+                &format!("--expected-version={busbar_ver}"),
+                &format!("--release-tag=v{busbar_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_check, Failure::Error(ref msg) if msg.contains("must reference the approved GitHub release repository")),
+            "unexpected direct-url --check-shas error: {err_check:?}"
+        );
+        let mut updated_sums = String::new();
+        for (i, asset) in verify_formula(busbar_src).unwrap().iter().enumerate() {
+            let fill = char::from(b'a' + (i as u8));
+            updated_sums.push_str(&format!("{}  {asset}\n", hex(fill)));
+        }
+        fs::write(dir.0.join("busbar-update.sums"), &updated_sums).unwrap();
+        let err_update = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                "--checksums=busbar-update.sums",
+                &format!("--expected-version={busbar_ver}"),
+                &format!("--release-tag=v{busbar_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_update, Failure::Error(ref msg) if msg.contains("must reference the approved GitHub release repository")),
+            "unexpected direct-url update error: {err_update:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&direct_path).unwrap(),
+            direct_evil_busbar
         );
 
         let admin_src = include_str!("../../../Formula/busbar-admin.rb");

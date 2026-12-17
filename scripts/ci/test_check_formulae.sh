@@ -631,4 +631,9 @@ fi
 # Both check_formulae.sh and check_formula_bindings.rb must pass on UTF-8 formulae under LC_ALL=C.
 (cd "$tmp" && env LC_ALL=C LANG=C sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
+sed 's@#{BASE}/busbar-aarch64-apple-darwin.tar.gz@https://github.com/evil/busbar/releases/download/v#{version}/busbar-aarch64-apple-darwin.tar.gz@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+! cmp -s Formula/busbar.rb "$tmp/Formula/busbar.rb" || { echo "FAIL: direct evil-url fixture did not modify Formula/busbar.rb" >&2; exit 1; }
+reject 'url not under #{BASE}'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
 echo "check_formulae self-test OK"

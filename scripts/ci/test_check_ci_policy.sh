@@ -272,6 +272,43 @@ include:
   - local: jobs.yml
 job: {timeout: 3h}
 YAML
+reject 'YAML merges are not allowed in timeout policy mappings' <<'YAML'
+.base: &base
+  timeout: 30m
+job:
+  <<: *base
+  timeout: 3h
+YAML
+reject 'tags must be a flow list or block list' <<'YAML'
+.tags: &t [native]
+job:
+  timeout: 3h
+  tags: *t
+YAML
+reject 'expected a literal runner tag' <<'YAML'
+.tag: &t native
+job:
+  timeout: 3h
+  tags:
+    - *t
+YAML
+reject 'job same-indent-no-timeout requires an explicit or inherited timeout' <<'YAML'
+same-indent-no-timeout:
+  rules:
+  - if: '$CI_PIPELINE_SOURCE == "push"'
+    timeout: 3h
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+.rule_defaults: &rule_defaults
+  when: on_success
+same-indent-rules:
+  timeout: 3h
+  rules:
+  - if: '$CI_PIPELINE_SOURCE == "push"'
+    <<: *rule_defaults
+  - if: '$CI_COMMIT_TAG'
+    timeout: 1m
+YAML
 
 sh "$checker" /dev/stdin <<'YAML'
 default:
