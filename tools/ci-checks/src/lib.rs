@@ -1873,9 +1873,11 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
 }
 
 fn versioned_release_base_repo(value: &str) -> Option<&str> {
-    let repo = value
-        .strip_suffix(".freeze")
-        .unwrap_or(value)
+    let trimmed = value.strip_suffix(".freeze").unwrap_or(value);
+    if trimmed == "\"https://getbusbar.com/download/busbar/v#{version}\"" {
+        return Some("GetBusbar/busbar");
+    }
+    let repo = trimmed
         .strip_prefix("\"https://github.com/")
         .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))?;
     repo.split_once('/')
@@ -1892,11 +1894,16 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
 
 fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
     expected_repos.iter().any(|repo| {
-        raw_url
+        let github_ok = raw_url
             .strip_prefix("https://github.com/")
             .and_then(|rest| rest.strip_prefix(repo))
             .and_then(|rest| rest.strip_prefix("/releases/download/v#{version}/"))
-            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
+            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
+        let download_ok = *repo == "GetBusbar/busbar"
+            && raw_url
+                .strip_prefix("https://getbusbar.com/download/busbar/v#{version}/")
+                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
+        github_ok || download_ok
     })
 }
 

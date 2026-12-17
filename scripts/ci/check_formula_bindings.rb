@@ -365,8 +365,10 @@ def verify_base(statements, tree, version_index, release_repo)
   end
   parts = string_parts([value])
   prefix, interpolation = parts
+  allowed_prefixes = ["https://github.com/#{release_repo}/releases/download/v"]
+  allowed_prefixes << "https://getbusbar.com/download/busbar/v" if release_repo == "GetBusbar/busbar"
   unless parts.size == 2 && prefix[0] == :@tstring_content &&
-         prefix[1] == "https://github.com/#{release_repo}/releases/download/v" &&
+         allowed_prefixes.include?(prefix[1]) &&
          interpolation[0] == :string_embexpr && interpolation[1].size == 1 &&
          interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "version"
     raise "BASE must reference the approved GitHub release URL"

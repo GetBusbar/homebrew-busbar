@@ -6,7 +6,7 @@ Homebrew tap for [Busbar](https://github.com/GetBusbar/busbar), the single-binar
 | --- | --- |
 | **Kind** | Homebrew tap (public distribution tool) |
 | **Formulae** | `busbar`, `busbar-admin` |
-| **Busbar** | 1.6.0 |
+| **Busbar** | 1.5.5 (1.6.0 on release) |
 | **License** | Apache-2.0 |
 | **Links** | [Busbar](https://github.com/GetBusbar/busbar) · [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) · [Security](SECURITY.md) |
 
@@ -43,14 +43,22 @@ There is no Linux arm64 build of `busbar-admin`.
 
 ## Verifying provenance
 
-You can check the downloaded gateway archive against its GitHub build attestation:
+For Busbar 1.6.0+ releases, verify the signed `SHA256SUMS` bundle with `cosign` and check the downloaded archive against it:
+
+```sh
+brew fetch GetBusbar/busbar/busbar
+cosign verify-blob --key busbar.pub --bundle SHA256SUMS.sigstore.json SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+```
+
+For the 1.5.5 release currently pinned in the tap, you can verify its GitHub build attestation:
 
 ```sh
 brew fetch GetBusbar/busbar/busbar
 gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar/busbar
 ```
 
-Attestations cover the downloaded release archive, not the extracted executable. These commands verify the version that the tap currently selects.
+Checks cover the downloaded release archive, not the extracted executable. These commands verify the version that the tap currently selects.
 
 ## Upgrading
 
@@ -62,7 +70,7 @@ brew upgrade busbar-admin
 
 ### From Busbar 1.5.5
 
-To move from 1.5.5 to 1.6.0, update the tap and upgrade the `busbar` formula as shown above. Before restarting the gateway on the new binary, read the 1.6.0 upgrade notes in the [Busbar repository](https://github.com/GetBusbar/busbar).
+Once Busbar 1.6.0 is published to the tap (currently serving 1.5.5), update the tap and upgrade the `busbar` formula as shown above. Before restarting the gateway on 1.6.0, read the 1.6.0 upgrade notes in the [Busbar repository](https://github.com/GetBusbar/busbar).
 
 ## Maintaining the formulae
 

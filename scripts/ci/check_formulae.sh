@@ -54,7 +54,14 @@ EOF
   )
   [ -z "$duplicates" ] || err "$f: duplicate sha256"
   b_all=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*([+*/%&|^-]|\*\*|<<|>>|\|\||&&)?=([^=~>]|$)')
-  b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
+  case "$f" in
+    Formula/busbar.rb)
+      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar/v#\{version\})"(\.freeze)?$')
+      ;;
+    *)
+      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
+      ;;
+  esac
   [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} line"
   valid_urls=$(count_formula_lines '^[[:space:]]*url "#{BASE}/[^"]*"$')
   [ "$valid_urls" -eq "$urls" ] || err "$f: url not under #{BASE}"

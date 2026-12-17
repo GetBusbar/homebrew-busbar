@@ -143,6 +143,13 @@ sed 's/^class Busbar </class Busbaar </' Formula/busbar.rb > "$tmp/Formula/busba
 reject "expected 'class Busbar < Formula' for busbar.rb"
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
+sed 's@https://github.com/GetBusbar/busbar/releases/download/v#{version}@https://getbusbar.com/download/busbar/v#{version}@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+(cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") || { echo "FAIL: getbusbar.com download BASE must be accepted for busbar.rb" >&2; exit 1; }
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+sed 's@https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{version}@https://getbusbar.com/download/busbar/v#{version}@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
 sed 's@/GetBusbar/busbar/releases/@/GetBusbar/busbar-cli-admin/releases/@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
