@@ -129,7 +129,11 @@ fn version_value(code: &str) -> Option<(usize, usize)> {
     let rest = quoted.strip_prefix('"')?;
     let start = code.len() - rest.len();
     let end = rest.find('"')?;
-    if end == 0 || !rest[end + 1..].bytes().all(|b| matches!(b, b' ' | b'\t' | b';')) {
+    if end == 0
+        || !rest[end + 1..]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b';'))
+    {
         return None;
     }
     Some((start, start + end))
@@ -159,7 +163,8 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
         }
         if sha_call && !matches!(sha_line(line), Some(Some(_))) {
             return Err(
-                "formula has a malformed sha256 line (expected 64 lowercase hex digits)".to_string()
+                "formula has a malformed sha256 line (expected 64 lowercase hex digits)"
+                    .to_string(),
             );
         }
         if version_call && formula_body.is_some() {
@@ -275,7 +280,9 @@ fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let line_no = idx + 1;
         if raw_line.len() > MAX_LINE_BYTES {
-            return Err(format!("checksums line {line_no}: line exceeds {MAX_LINE_BYTES} bytes"));
+            return Err(format!(
+                "checksums line {line_no}: line exceeds {MAX_LINE_BYTES} bytes"
+            ));
         }
         if raw_line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -285,7 +292,9 @@ fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
         }
         let escaped = raw_line.starts_with(b"\\");
         let line = raw_line.strip_prefix(b"\\").unwrap_or(raw_line);
-        let sha = line.get(..64).filter(|sha| sha.iter().all(u8::is_ascii_hexdigit));
+        let sha = line
+            .get(..64)
+            .filter(|sha| sha.iter().all(u8::is_ascii_hexdigit));
         let Some(sha) = sha else {
             return Err(format!(
                 "checksums line {}: checksums must be 64 hexadecimal digits",
@@ -294,7 +303,11 @@ fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
         };
         let name = match line.get(64..) {
             Some([b' ', b' ' | b'*', name @ ..]) if !name.is_empty() && !name.contains(&0) => name,
-            _ => return Err(format!("checksums line {line_no}: expected a checksum mode and filename")),
+            _ => {
+                return Err(format!(
+                    "checksums line {line_no}: expected a checksum mode and filename"
+                ))
+            }
         };
         let name = if escaped {
             decode_checksum_name(name)
@@ -303,11 +316,15 @@ fn parse_checksum_bytes(contents: &[u8]) -> Result<BTreeMap<String, String>> {
             name.to_vec()
         };
         let asset = name.strip_prefix(b"./").unwrap_or(&name);
-        let sha = sha.iter().map(|b| b.to_ascii_lowercase() as char).collect::<String>();
+        let sha = sha
+            .iter()
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect::<String>();
         if map.insert(asset.to_vec(), sha).is_some() {
             return Err(format!(
                 "checksums line {}: duplicate archive entry '{}'",
-                line_no, String::from_utf8_lossy(asset)
+                line_no,
+                String::from_utf8_lossy(asset)
             ));
         }
     }
@@ -420,9 +437,13 @@ fn asset_from_url(raw_url: &str, target_version: Option<&str>) -> Result<String>
     let url = raw_url.strip_prefix("#{BASE}/").unwrap_or(raw_url);
     if url.split(VERSION_PLACEHOLDER).any(|literal| {
         literal.contains(['?', '#', '\\'])
-            || literal.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            || literal
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
     }) {
-        return Err(format!("url '{raw_url}' contains unsupported URL characters"));
+        return Err(format!(
+            "url '{raw_url}' contains unsupported URL characters"
+        ));
     }
     let (_, tail) = raw_url
         .rsplit_once('/')
@@ -509,7 +530,11 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
         let (tag, tail) = rest[1..].split_once(quote)?;
         (tag, tail)
     } else {
-        if !rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        if !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
             return None;
         }
         let end = rest
@@ -519,7 +544,11 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
     };
     let interpolated = !rest.starts_with('\'');
     Some((
-        Heredoc { tag, indented, interpolated },
+        Heredoc {
+            tag,
+            indented,
+            interpolated,
+        },
         input.len() - tail.len(),
     ))
 }
@@ -634,7 +663,9 @@ fn operand_before_operator(before: &str, is_local: impl FnOnce(&str) -> bool) ->
         .is_some_and(|c| c.is_ascii_digit() || c.is_uppercase())
         || token.starts_with(['@', '$'])
         || matches!(token, "nil" | "true" | "false" | "self")
-        || token.strip_prefix('?').is_some_and(|value| value.chars().count() == 1)
+        || token
+            .strip_prefix('?')
+            .is_some_and(|value| value.chars().count() == 1)
         || (!qualifier.ends_with(['.', ':']) && is_local(token))
 }
 
@@ -645,7 +676,8 @@ fn regex_opener(prefix: &str, tail: &[u8], is_local: impl FnOnce(&str) -> bool) 
     let before = prefix.trim_end();
     if before.is_empty()
         || before.ends_with([
-            '(', ',', '=', '[', '{', ';', '~', '!', '?', ':', '+', '-', '*', '&', '|', '^', '<', '>',
+            '(', ',', '=', '[', '{', ';', '~', '!', '?', ':', '+', '-', '*', '&', '|', '^', '<',
+            '>',
         ])
     {
         return true;
@@ -659,8 +691,17 @@ fn regex_opener(prefix: &str, tail: &[u8], is_local: impl FnOnce(&str) -> bool) 
         .unwrap_or("");
     if matches!(
         token,
-        "match" | "assert_match" | "sub" | "gsub" | "if" | "unless" | "when"
-            | "return" | "and" | "or" | "not"
+        "match"
+            | "assert_match"
+            | "sub"
+            | "gsub"
+            | "if"
+            | "unless"
+            | "when"
+            | "return"
+            | "and"
+            | "or"
+            | "not"
     ) {
         return true;
     }
@@ -689,7 +730,8 @@ fn formal_parameter(tail: &str) -> Option<&str> {
         .trim_start_matches(['*', '&'])
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()?;
-    name.starts_with(|c: char| c.is_lowercase() || c == '_').then_some(name)
+    name.starts_with(|c: char| c.is_lowercase() || c == '_')
+        .then_some(name)
 }
 
 struct BlockParameters {
@@ -774,7 +816,9 @@ impl LocalScopes<'_> {
             &current_blocks
         };
         let contains = |opener: &usize| {
-            self.parameters.get(opener).is_some_and(|locals| locals.contains(name))
+            self.parameters
+                .get(opener)
+                .is_some_and(|locals| locals.contains(name))
         };
         let mut lexical_start = 0;
         for block in blocks.iter().rev() {
@@ -836,9 +880,10 @@ fn base_assignment_value(code: &str) -> Option<&str> {
 }
 
 fn inline_formula_declaration(code: &str) -> Option<&'static str> {
-    if code.strip_prefix("url").is_some_and(|tail| {
-        tail.starts_with('(') || tail.trim_start().starts_with(['"', '\''])
-    }) {
+    if code
+        .strip_prefix("url")
+        .is_some_and(|tail| tail.starts_with('(') || tail.trim_start().starts_with(['"', '\'']))
+    {
         return Some("url");
     }
     if dependency_tail(code).is_some() {
@@ -919,11 +964,16 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(heredoc) = heredocs.front() {
             let body_start = *heredoc_start.get_or_insert(start);
-            let candidate = if heredoc.indented { line.trim_start_matches([' ', '\t']) } else { line };
+            let candidate = if heredoc.indented {
+                line.trim_start_matches([' ', '\t'])
+            } else {
+                line
+            };
             if candidate == heredoc.tag {
                 if heredoc.interpolated {
                     if let Some(opener) = result.last_mut() {
-                        opener.other_base_use |= unmodeled_base_in_heredoc(&source[body_start..start]);
+                        opener.other_base_use |=
+                            unmodeled_base_in_heredoc(&source[body_start..start]);
                     }
                 }
                 heredoc_start = None;
@@ -969,11 +1019,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let bare_parameter_start = def_header
             .filter(|_| parameter_list_start.is_none())
             .and_then(|header| {
-            let (_, tail) = header.trim_start().split_once(char::is_whitespace)?;
-            let tail = tail.trim_start();
-            formal_parameter(tail)?;
-            Some(line.len() - tail.len())
-        });
+                let (_, tail) = header.trim_start().split_once(char::is_whitespace)?;
+                let tail = tail.trim_start();
+                formal_parameter(tail)?;
+                Some(line.len() - tail.len())
+            });
         let mut method_locals = BTreeSet::new();
         let dependency = !continued_literal && dependency_tail(line.trim_start()).is_some();
         let mut dependency_brackets = 0usize;
@@ -1053,7 +1103,10 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             } else {
                 resumed_at.get_or_insert(i);
                 if matches!(byte, b'B' | b'c' | b'r') && !line[..i].ends_with(identifier_char) {
-                    let name = line[i..].split(|c| !identifier_char(c)).next().unwrap_or("");
+                    let name = line[i..]
+                        .split(|c| !identifier_char(c))
+                        .next()
+                        .unwrap_or("");
                     if name == "BASE" {
                         // Other uses can hide writes in Ruby syntax this lexer does not model.
                         let allowed = !continued_literal
@@ -1122,7 +1175,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     } else {
                         local_scopes.lexical.last().unwrap().contains(name)
                             || local_scopes.parameter_is_local(
-                                name, start, &line[..i], &separators, &block_keywords,
+                                name,
+                                start,
+                                &line[..i],
+                                &separators,
+                                &block_keywords,
                             )
                     }
                 };
@@ -1190,13 +1247,15 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         parameter_expected = true;
                     }
-                    b';' if (paren_depth == line_paren_depth && brace_depth == line_brace_depth)
+                    b';' if (paren_depth == line_paren_depth
+                        && brace_depth == line_brace_depth)
                         || (has_expression_opener
                             && closes_block(
                                 line[i + 1..].split([';', '#']).next().unwrap_or("").trim(),
                             )) =>
                     {
-                        if bare_parameters && paren_depth == parameter_paren_depth
+                        if bare_parameters
+                            && paren_depth == parameter_paren_depth
                             && parameter_bracket_depth == 0
                             && brace_depth == parameter_brace_depth
                         {
@@ -1205,14 +1264,15 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         separators.push(i);
                     }
                     b'=' if block_parameters.is_none()
-                        && !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) => {
+                        && !matches!(bytes.get(i + 1), Some(b'=' | b'>' | b'~')) =>
+                    {
                         if continued_parameters
                             && parameter_list_end.is_some_and(|end| line[end..i].trim().is_empty())
                         {
                             endless_body_start = Some(i + 1);
-                        } else if let Some(header) = def_header.filter(|_| {
-                            paren_depth == 0 && endless_body_start.is_none()
-                        }) {
+                        } else if let Some(header) =
+                            def_header.filter(|_| paren_depth == 0 && endless_body_start.is_none())
+                        {
                             let header = &header[..i - (line.len() - header.len())];
                             let method = header.split('(').next().unwrap_or("").trim();
                             if method.split_ascii_whitespace().count() == 1
@@ -1225,7 +1285,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             method_locals.extend(assignment_local(&line[..i]));
                         } else if let Some(name) = assignment_local(&line[..i]) {
                             if !local_scopes.parameter_is_local(
-                                name, start, &line[..i], &separators, &block_keywords,
+                                name,
+                                start,
+                                &line[..i],
+                                &separators,
+                                &block_keywords,
                             ) {
                                 local_scopes.lexical.last_mut().unwrap().insert(name);
                             }
@@ -1253,7 +1317,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     {
                         regex_class = Some(false);
                     }
-                    b'%' if (i == 0 || bytes[i - 1].is_ascii_whitespace()
+                    b'%' if (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
                         || b"(,=[{;+-*/<>&|^!~?:".contains(&bytes[i - 1]))
                         && character_end != Some(line[..i].trim_end().len())
                         && !operand_before_operator(line[..i].trim_end(), is_local) =>
@@ -1269,7 +1334,8 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         break;
                     }
                     b'<' if bytes[i..].starts_with(b"<<")
-                        && (i == 0 || bytes[i - 1].is_ascii_whitespace()
+                        && (i == 0
+                            || bytes[i - 1].is_ascii_whitespace()
                             || b"(,=[{;".contains(&bytes[i - 1]))
                         && character_end != Some(line[..i].trim_end().len())
                         && !operand_before_operator(line[..i].trim_end(), is_local) =>
@@ -1280,20 +1346,24 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             continue;
                         }
                     }
-                    b'u' | b'd' if i != first_token
-                        && i > 0
-                        && (bytes[i - 1].is_ascii_whitespace()
-                            || b";{(".contains(&bytes[i - 1])
-                            || line[..i].ends_with("self."))
-                        && inline_formula_declaration(&line[i..]).is_some() =>
+                    b'u' | b'd'
+                        if i != first_token
+                            && i > 0
+                            && (bytes[i - 1].is_ascii_whitespace()
+                                || b";{(".contains(&bytes[i - 1])
+                                || line[..i].ends_with("self."))
+                            && inline_formula_declaration(&line[i..]).is_some() =>
                     {
                         inline_declaration = inline_formula_declaration(&line[i..]);
                     }
-                    b'v' | b's' if i == 0 || bytes[i - 1].is_ascii_whitespace()
-                        || b";{([=,.".contains(&bytes[i - 1])
-                        || line[..i].ends_with("::") =>
+                    b'v' | b's'
+                        if i == 0
+                            || bytes[i - 1].is_ascii_whitespace()
+                            || b";{([=,.".contains(&bytes[i - 1])
+                            || line[..i].ends_with("::") =>
                     {
-                        if byte == b'v' && setter_call(&line[i..], &source[next_line..], "version") {
+                        if byte == b'v' && setter_call(&line[i..], &source[next_line..], "version")
+                        {
                             version_call = true;
                         } else if byte == b's'
                             && setter_call(&line[i..], &source[next_line..], "sha256")
@@ -1340,9 +1410,14 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             }
             i += 1;
         }
-        if bare_parameters && !parameter_expected && paren_depth == parameter_paren_depth
-            && parameter_bracket_depth == 0 && brace_depth == parameter_brace_depth
-            && quote.is_none() && percent.is_none() && regex_class.is_none()
+        if bare_parameters
+            && !parameter_expected
+            && paren_depth == parameter_paren_depth
+            && parameter_bracket_depth == 0
+            && brace_depth == parameter_brace_depth
+            && quote.is_none()
+            && percent.is_none()
+            && regex_class.is_none()
         {
             bare_parameters = false;
         }
@@ -1414,24 +1489,27 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 brace_depth: line_brace_depth,
                 events,
                 inline_declaration,
-                unsupported_dependency: dependency && (
-                    dependency_splat
-                    || paren_depth > line_paren_depth
-                    || bracket_depth > line_bracket_depth
-                    || brace_depth > line_brace_depth
-                    || dependency_brackets > 0
-                    || quote.is_some()
-                    || percent.is_some()
-                    || regex_class.is_some()
-                    || !heredocs.is_empty()
-                    || dependency_tail(code).is_some_and(|tail| {
-                        tail.is_empty() || tail.ends_with([',', '\\']) || tail.ends_with("=>")
-                    })
-                ),
+                unsupported_dependency: dependency
+                    && (dependency_splat
+                        || paren_depth > line_paren_depth
+                        || bracket_depth > line_bracket_depth
+                        || brace_depth > line_brace_depth
+                        || dependency_brackets > 0
+                        || quote.is_some()
+                        || percent.is_some()
+                        || regex_class.is_some()
+                        || !heredocs.is_empty()
+                        || dependency_tail(code).is_some_and(|tail| {
+                            tail.is_empty() || tail.ends_with([',', '\\']) || tail.ends_with("=>")
+                        })),
                 version_call,
                 sha_call,
                 escaped_dependency,
-                base_assignment: if base_assignment { base_assignment_value(code) } else { None },
+                base_assignment: if base_assignment {
+                    base_assignment_value(code)
+                } else {
+                    None
+                },
                 other_base_use,
             });
         }
@@ -1497,11 +1575,12 @@ fn expression_opener(before: &str, rest: &str) -> bool {
             .into_iter()
             .any(|suffix| before.ends_with(suffix))
         || (separated && before.ends_with(['?', ':']))
-        || before.strip_suffix('=').is_some_and(|lhs| !lhs.ends_with(['=', '!', '<', '>']));
+        || before
+            .strip_suffix('=')
+            .is_some_and(|lhs| !lhs.ends_with(['=', '!', '<', '>']));
     let starts_with_keyword = |keyword: &str| {
-        rest.strip_prefix(keyword).is_some_and(|tail| {
-            tail.is_empty() || tail.starts_with([' ', '\t', '(', ';', '#'])
-        })
+        rest.strip_prefix(keyword)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t', '(', ';', '#']))
     };
     (expects_expression
         && ["if", "unless", "case", "begin", "while", "until"]
@@ -1547,7 +1626,10 @@ fn platform_condition(statement: &str) -> Option<BlockFrame> {
         return None;
     }
     let condition = tail.trim();
-    let mut condition = condition.strip_suffix(" then").unwrap_or(condition).trim_end();
+    let mut condition = condition
+        .strip_suffix(" then")
+        .unwrap_or(condition)
+        .trim_end();
     while let Some(inner) = condition
         .strip_prefix('(')
         .and_then(|inner| inner.strip_suffix(')'))
@@ -1583,7 +1665,10 @@ fn block_events(
         let statement = untrimmed.trim();
         let statement_start = end - untrimmed.trim_start().len();
         let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
-        let keyword = statement.split(|c| !identifier_char(c)).next().unwrap_or("");
+        let keyword = statement
+            .split(|c| !identifier_char(c))
+            .next()
+            .unwrap_or("");
         if matches!(keyword, "else" | "elsif" | "rescue" | "ensure") {
             events.push(BlockEvent::Alternate);
         }
@@ -1611,9 +1696,9 @@ fn block_events(
                 continue;
             }
             match keyword {
-                BlockKeyword::Expression { loop_header: expression_loop }
-                    if offset > statement_start =>
-                {
+                BlockKeyword::Expression {
+                    loop_header: expression_loop,
+                } if offset > statement_start => {
                     events.push(BlockEvent::Open(BlockKind::Other));
                     loop_header |= expression_loop;
                 }
@@ -1644,9 +1729,9 @@ fn dependency_tail(code: &str) -> Option<&str> {
 
 fn depends_on_os(code: &str) -> Option<Result<TargetOs>> {
     let tail = dependency_tail(code)?;
-    let args = tail.strip_prefix('(').map_or(tail, |args| {
-        args.strip_suffix(')').unwrap_or(args).trim()
-    });
+    let args = tail
+        .strip_prefix('(')
+        .map_or(tail, |args| args.strip_suffix(')').unwrap_or(args).trim());
     match args {
         ":macos" | ":\"macos\"" | ":'macos'" => Some(Ok(TargetOs::Macos)),
         ":linux" | ":\"linux\"" | ":'linux'" => Some(Ok(TargetOs::Linux)),
@@ -1764,7 +1849,11 @@ fn verify_block_binding(asset: &str, os: Option<TargetOs>, arch: Option<TargetAr
     }
 
     match arch {
-        None => return Err(format!("archive '{asset}' has no enclosing architecture constraint")),
+        None => {
+            return Err(format!(
+                "archive '{asset}' has no enclosing architecture constraint"
+            ))
+        }
         Some(TargetArch::Arm64) if !is_arm64 || is_x86_64 => {
             return Err(format!(
                 "archive '{}' does not match enclosing arm64 block",
@@ -1822,7 +1911,11 @@ fn live_tap_identity(
         let target_id = (target.dev(), target.ino());
         for (rel, class_name, repo) in [
             ("Formula/busbar.rb", "Busbar", "GetBusbar/busbar"),
-            ("Formula/busbar-admin.rb", "BusbarAdmin", "GetBusbar/busbar-cli-admin"),
+            (
+                "Formula/busbar-admin.rb",
+                "BusbarAdmin",
+                "GetBusbar/busbar-cli-admin",
+            ),
         ] {
             if let Ok(live) = root.confine(Path::new(rel)) {
                 if let Ok(file) = live.open() {
@@ -1900,7 +1993,6 @@ fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
 
 const BUSBAR_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar"];
 const BUSBAR_ADMIN_LIVE_REPOS: [&str; 1] = ["GetBusbar/busbar-cli-admin"];
-const BUSBAR_ADMIN_COMPAT_REPOS: [&str; 2] = ["GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin"];
 
 fn has_versioned_release_path(url: &str) -> bool {
     let path = url.split_once("://").map_or(url, |(_, rest)| {
@@ -1992,18 +2084,23 @@ fn extract_slots(
             return Err("multiline or splatted depends_on arguments are unsupported".to_string());
         }
         if escaped_dependency {
-            return Err("escape sequences in quoted depends_on arguments are unsupported".to_string());
+            return Err(
+                "escape sequences in quoted depends_on arguments are unsupported".to_string(),
+            );
         }
         if other_base_use
             || base_assignment.is_some()
                 && (base_seen || !modeled || formula_scope != Some(scope) || archive_seen)
         {
             return Err(
-                "formula requires a single BASE assignment in the formula class body".to_string()
+                "formula requires a single BASE assignment in the formula class body".to_string(),
             );
         }
         base_seen |= base_assignment.is_some();
-        if (bind_release_urls || approved_repos.is_some()) && modeled && formula_scope == Some(scope) {
+        if (bind_release_urls || approved_repos.is_some())
+            && modeled
+            && formula_scope == Some(scope)
+        {
             version_seen |= version_call && version_value(code).is_some();
             if let Some(value) = base_assignment {
                 if !version_seen {
@@ -2032,7 +2129,7 @@ fn extract_slots(
         {
             if !modeled {
                 return Err(
-                    "sha256 declaration is outside modeled formula platform blocks".to_string()
+                    "sha256 declaration is outside modeled formula platform blocks".to_string(),
                 );
             }
             let sha_offset = parsed.ok_or_else(|| {
@@ -2119,7 +2216,10 @@ fn extract_slots(
             }
             match event {
                 BlockEvent::Alternate if scopes[scope].2 => {
-                    return Err("alternate branches are outside modeled formula platform blocks".to_string());
+                    return Err(
+                        "alternate branches are outside modeled formula platform blocks"
+                            .to_string(),
+                    );
                 }
                 BlockEvent::Alternate => {}
                 BlockEvent::Close => {
@@ -2158,7 +2258,7 @@ fn extract_slots(
                         if required_repo.is_none() {
                             approved_repos = class_name.and_then(|name| match name {
                                 "Busbar" => Some(&BUSBAR_APPROVED_REPOS[..]),
-                                "BusbarAdmin" => Some(&BUSBAR_ADMIN_COMPAT_REPOS[..]),
+                                "BusbarAdmin" => Some(&BUSBAR_ADMIN_LIVE_REPOS[..]),
                                 _ => None,
                             });
                         }
@@ -2231,9 +2331,9 @@ fn extract_slots(
             .iter()
             .copied()
             .filter(|&(os, arch)| frame.selects(os, arch));
-        let (os, arch) = selected.next().ok_or_else(|| {
-            format!("archive '{}' has no active documented target", slot.asset)
-        })?;
+        let (os, arch) = selected
+            .next()
+            .ok_or_else(|| format!("archive '{}' has no active documented target", slot.asset))?;
         verify_block_binding(&slot.asset, Some(os), Some(arch))?;
         if selected.next().is_some() {
             return Err(format!(
@@ -2257,10 +2357,14 @@ fn extract_slots(
                 scopes[scope].1.selects(os, arch) && !requirement.selects(os, arch)
             });
             if count != 0 && !excluded {
-                return Err(format!("archive applies to unsupported platform {os:?}/{arch:?}"));
+                return Err(format!(
+                    "archive applies to unsupported platform {os:?}/{arch:?}"
+                ));
             }
         } else if count != 1 {
-            return Err(format!("expected exactly one archive for {os:?}/{arch:?}, found {count}"));
+            return Err(format!(
+                "expected exactly one archive for {os:?}/{arch:?}, found {count}"
+            ));
         }
     }
     Ok(slots)
@@ -2423,7 +2527,11 @@ fn verify_checksums(
     if let Some(version) = current_version {
         version_tuple(version)?;
     }
-    check_checksum_version(current_version, expected_version, "--check-shas verification")?;
+    check_checksum_version(
+        current_version,
+        expected_version,
+        "--check-shas verification",
+    )?;
     let slots = extract_slots(
         source,
         current_version,
@@ -2611,7 +2719,11 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
             }
             if !matches!(
                 name.as_str(),
-                "--version" | "--check-version" | "--checksums" | "--expected-version" | "--release-tag"
+                "--version"
+                    | "--check-version"
+                    | "--checksums"
+                    | "--expected-version"
+                    | "--release-tag"
             ) {
                 return Err(Failure::Usage(format!("unrecognized argument: {name}")));
             }
@@ -2679,7 +2791,9 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
         }
         let confined_sums = root.confine(&sums_path).map_err(Failure::Error)?;
         let input = confined_sums.open().map_err(Failure::Error)?;
-        let sums = confined_sums.read_bytes(&input, MAX_CHECKSUM_BYTES).map_err(Failure::Error)?;
+        let sums = confined_sums
+            .read_bytes(&input, MAX_CHECKSUM_BYTES)
+            .map_err(Failure::Error)?;
         Checksums::Manifest(parse_checksum_bytes(&sums).map_err(Failure::Error)?)
     } else {
         if positional.is_empty() {
@@ -2687,7 +2801,8 @@ fn run_in_os(root: &Path, args: &[impl AsRef<OsStr>]) -> std::result::Result<Str
                 "expected --checksums FILE or ASSET=SHA256 arguments".to_string(),
             ));
         }
-        let pairs = positional.iter()
+        let pairs = positional
+            .iter()
             .map(|arg| text_arg(arg, "ASSET=SHA256"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Checksums::Exact(parse_asset_pairs(&pairs).map_err(Failure::Error)?)
@@ -2757,7 +2872,9 @@ mod tests {
             "puts <<~TEXT\n    #{BASE += \"/assets\"}\n  TEXT",
         ] {
             let source = original.replace(".freeze\n", &format!(".freeze\n  {mutation}\n"));
-            assert!(verify_formula(&source).unwrap_err().contains("single BASE assignment"));
+            assert!(verify_formula(&source)
+                .unwrap_err()
+                .contains("single BASE assignment"));
             assert!(extract_slots(&source, Some("1.0.0"), true, None)
                 .unwrap_err()
                 .contains("single BASE assignment"));
@@ -2768,7 +2885,9 @@ mod tests {
             "    on_arm do\n      BASE += \"/assets\"\n",
             1,
         );
-        assert!(verify_formula(&nested).unwrap_err().contains("single BASE assignment"));
+        assert!(verify_formula(&nested)
+            .unwrap_err()
+            .contains("single BASE assignment"));
     }
 
     #[test]
@@ -2780,7 +2899,9 @@ mod tests {
                 &format!("    {clause}\n      raise \"boom\"\n    end\n  end"),
                 1,
             );
-            assert!(verify_formula(&source).unwrap_err().contains("alternate branches"));
+            assert!(verify_formula(&source)
+                .unwrap_err()
+                .contains("alternate branches"));
         }
     }
 
@@ -2792,7 +2913,9 @@ mod tests {
                 ".freeze\n",
                 &format!(".freeze\n  depends_on {dependency}\n"),
             );
-            assert!(verify_formula(&source).unwrap_err().contains("escape sequences"));
+            assert!(verify_formula(&source)
+                .unwrap_err()
+                .contains("escape sequences"));
         }
     }
 
@@ -2907,7 +3030,15 @@ mod tests {
         let original = formula("01.5.5", &two('a', 'b'));
         let path = dir.write(&original);
         assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5")
+            )
+            .unwrap_err(),
             version_tuple("01.5.5").unwrap_err()
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -2947,7 +3078,15 @@ mod tests {
         // Pass arguments in reverse order of the formula; matching must bind by filename.
         run_in(
             &dir.0,
-            &args(&[file, &linux_arg, &mac_arg, "--expected-version", "1.0.0", "--release-tag", "v1.0.0"]),
+            &args(&[
+                file,
+                &linux_arg,
+                &mac_arg,
+                "--expected-version",
+                "1.0.0",
+                "--release-tag",
+                "v1.0.0",
+            ]),
         )
         .unwrap();
         assert_eq!(
@@ -2977,7 +3116,15 @@ mod tests {
         let sums_str = sums.to_str().unwrap();
         run_in(
             &dir.0,
-            &args(&[file, "--checksums", sums_str, "--version", "1.0.1", "--release-tag", "v1.0.1"]),
+            &args(&[
+                file,
+                "--checksums",
+                sums_str,
+                "--version",
+                "1.0.1",
+                "--release-tag",
+                "v1.0.1",
+            ]),
         )
         .unwrap();
         assert_eq!(
@@ -3016,9 +3163,18 @@ mod tests {
             "expected release tag v0.2.4, found v0.2.3".to_string(),
         ));
         assert_eq!(
-            run_in(&dir.0, &args(&[
-                file, &new_mac, &new_linux, "--version", "0.2.4", "--release-tag", "v0.2.3",
-            ])),
+            run_in(
+                &dir.0,
+                &args(&[
+                    file,
+                    &new_mac,
+                    &new_linux,
+                    "--version",
+                    "0.2.4",
+                    "--release-tag",
+                    "v0.2.3",
+                ])
+            ),
             mismatch
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), src);
@@ -3032,7 +3188,12 @@ mod tests {
         assert!(updated.contains(&format!("sha256 \"{}\"", hex('c'))));
         assert!(updated.contains(&format!("sha256 \"{}\"", hex('d'))));
         let mut verify = args(&[
-            file, "--check-shas", "--expected-version", "0.2.4", &new_mac, &new_linux,
+            file,
+            "--check-shas",
+            "--expected-version",
+            "0.2.4",
+            &new_mac,
+            &new_linux,
         ]);
         assert_eq!(run_in(&dir.0, &verify), Ok(String::new()));
         verify.extend(args(&["--release-tag", "v0.2.3"]));
@@ -3043,7 +3204,11 @@ mod tests {
 
     #[test]
     fn archive_version_must_be_a_delimited_token() {
-        for asset in ["v1.5.6.tar.gz", "busbar-1.5.6-aarch64.tar.gz", "busbar_v1.5.6.tar.gz"] {
+        for asset in [
+            "v1.5.6.tar.gz",
+            "busbar-1.5.6-aarch64.tar.gz",
+            "busbar_v1.5.6.tar.gz",
+        ] {
             assert!(has_version_token(asset, "1.5.6"), "{asset}");
         }
         for asset in [
@@ -3142,7 +3307,10 @@ mod tests {
     #[test]
     fn archives_inside_unmodeled_blocks_are_rejected() {
         let source = formula("1.5.5", &two('a', 'b'));
-        let archive = format!("      url \"#{{BASE}}/{MAC_ARM}\"\n      sha256 \"{}\"\n", hex('a'));
+        let archive = format!(
+            "      url \"#{{BASE}}/{MAC_ARM}\"\n      sha256 \"{}\"\n",
+            hex('a')
+        );
         for opener in [
             "on_ventura do",
             "if enabled",
@@ -3163,10 +3331,10 @@ mod tests {
         let sha = format!("    sha256 \"{}\"", hex('b'));
         let arch = "    depends_on arch: :x86_64";
         let source = formula("1.5.5", &two('a', 'b')).replace(
+            &format!("    on_intel do\n      url \"#{{BASE}}/{LINUX_INTEL}\"\n  {sha}  \n    end"),
             &format!(
-                "    on_intel do\n      url \"#{{BASE}}/{LINUX_INTEL}\"\n  {sha}  \n    end"
+                "    on_intel do\n{arch}\n    url \"#{{BASE}}/{LINUX_INTEL}\"\n{sha}\n    end"
             ),
-            &format!("    on_intel do\n{arch}\n    url \"#{{BASE}}/{LINUX_INTEL}\"\n{sha}\n    end"),
         );
         assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
         for (declaration, replacement) in [
@@ -3174,8 +3342,14 @@ mod tests {
             (sha.as_str(), format!("    [].each {{\n{sha}\n    }}")),
             (sha.as_str(), format!("    on_intel do\n{sha}\n    end")),
             (arch, "    [].each { depends_on arch: :x86_64 }".to_string()),
-            (arch, "    [].each {\n      depends_on arch: :x86_64\n    }".to_string()),
-            (arch, "    if enabled\n      depends_on arch: :x86_64\n    end".to_string()),
+            (
+                arch,
+                "    [].each {\n      depends_on arch: :x86_64\n    }".to_string(),
+            ),
+            (
+                arch,
+                "    if enabled\n      depends_on arch: :x86_64\n    end".to_string(),
+            ),
             (arch, format!("{arch}, arch: :arm64")),
             (arch, format!("{arch} if enabled")),
             (arch, format!("{arch} unless disabled")),
@@ -3186,7 +3360,15 @@ mod tests {
             assert!(verify_formula(&original).is_err(), "{replacement}");
             let path = dir.write(&original);
             assert!(
-                update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).is_err(),
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two('c', 'd'),
+                    None,
+                    Some("1.5.5"),
+                    Some("v1.5.5")
+                )
+                .is_err(),
                 "{replacement}"
             );
             assert_eq!(fs::read(path).unwrap(), original.as_bytes());
@@ -3228,7 +3410,15 @@ mod tests {
         let original = formula("1.0.0", &two('a', 'b'));
         let path = dir.write(&original);
         let inode = fs::metadata(&path).unwrap().ino();
-        update(&dir.0, &path, &exact_two('a', 'b'), None, Some("1.0.0"), Some("v1.0.0")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('a', 'b'),
+            None,
+            Some("1.0.0"),
+            Some("v1.0.0"),
+        )
+        .unwrap();
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
@@ -3263,7 +3453,15 @@ mod tests {
     fn updates_version_and_checksums_together() {
         let dir = Dir::new("version");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.1"), None, Some("v1.0.1")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.0.1"),
+            None,
+            Some("v1.0.1"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             formula("1.0.1", &two('c', 'd'))
@@ -3274,17 +3472,15 @@ mod tests {
     #[test]
     fn rejects_version_bump_with_a_hardcoded_release_base() {
         let dir = Dir::new("hardcoded-base");
-        let original = formula("1.5.5", &two('a', 'b'))
-            .replace("/releases/download/v#{version}", "/releases/download/v1.5.5");
+        let original = formula("1.5.5", &two('a', 'b')).replace(
+            "/releases/download/v#{version}",
+            "/releases/download/v1.5.5",
+        );
         let path = dir.write(&original);
         let file = path.to_str().unwrap();
         let mac = pair(MAC_ARM, 'c');
         let linux = pair(LINUX_INTEL, 'd');
-        let error = run_in(
-            &dir.0,
-            &args(&[file, &mac, &linux, "--version", "1.5.6"]),
-        )
-        .unwrap_err();
+        let error = run_in(&dir.0, &args(&[file, &mac, &linux, "--version", "1.5.6"])).unwrap_err();
 
         assert!(
             matches!(error, Failure::Error(message) if message.contains("requires BASE to use #{version}"))
@@ -3303,11 +3499,7 @@ mod tests {
         let file = path.to_str().unwrap();
         let mac = pair(MAC_ARM, 'c');
         let linux = pair(LINUX_INTEL, 'd');
-        let error = run_in(
-            &dir.0,
-            &args(&[file, &mac, &linux, "--version", "1.5.6"]),
-        )
-        .unwrap_err();
+        let error = run_in(&dir.0, &args(&[file, &mac, &linux, "--version", "1.5.6"])).unwrap_err();
 
         assert!(
             matches!(error, Failure::Error(message) if message.contains("BASE must follow the class-level version declaration"))
@@ -3330,7 +3522,15 @@ mod tests {
                 )
         };
         let path = dir.write(&direct_urls(formula("1.5.5", &two('a', 'b'))));
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             direct_urls(formula("1.5.6", &two('c', 'd')))
@@ -3357,9 +3557,12 @@ mod tests {
             let path = dir.write(&original);
             for version in [None, Some("1.5.6")] {
                 let expected_version = version.is_none().then_some("1.5.5");
-                let error = update(&dir.0, &path, &checksums, version, expected_version, None)
-                    .unwrap_err();
-                assert!(error.contains("contains unsupported URL characters"), "{error}");
+                let error =
+                    update(&dir.0, &path, &checksums, version, expected_version, None).unwrap_err();
+                assert!(
+                    error.contains("contains unsupported URL characters"),
+                    "{error}"
+                );
                 assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
             }
         }
@@ -3374,8 +3577,19 @@ mod tests {
                 &format!("https://example.com/releases/v#{{version}}/{segment}/v1.5.5/{MAC_ARM}"),
             );
             let path = dir.write(&original);
-            let error = update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap_err();
-            assert!(error.contains("must use #{version} in its release path"), "{error}");
+            let error = update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                Some("1.5.6"),
+                None,
+                Some("v1.5.6"),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("must use #{version} in its release path"),
+                "{error}"
+            );
             assert_eq!(fs::read_to_string(path).unwrap(), original);
         }
     }
@@ -3395,7 +3609,15 @@ mod tests {
                 let path = dir.write(&original);
                 assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
                 assert_eq!(
-                    update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+                    update(
+                        &dir.0,
+                        &path,
+                        &exact_two('c', 'd'),
+                        None,
+                        Some("1.5.5"),
+                        Some("v1.5.5")
+                    )
+                    .unwrap_err(),
                     expected
                 );
                 assert_eq!(fs::read_to_string(path).unwrap(), original);
@@ -3416,7 +3638,15 @@ mod tests {
         let original = spaced(formula("1.5.5", &two('a', 'b')));
         assert_eq!(verify_formula(&original).unwrap(), [MAC_ARM, LINUX_INTEL]);
         let path = dir.write(&original);
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             spaced(formula("1.5.6", &two('c', 'd')))
@@ -3431,7 +3661,15 @@ mod tests {
         let path = dir.write(&original);
 
         assert!(is_newer(&original, "1.5.6").unwrap());
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         let expected = formula("1.5.6", &two('c', 'd'))
             .replace("version \"1.5.6\"", "version \"1.5.6\" # stable");
         assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
@@ -3445,8 +3683,18 @@ mod tests {
         original.push_str(&" ".repeat(MAX_FORMULA_BYTES as usize - original.len()));
         let path = dir.write(&original);
 
-        let error = update(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.10"), None, Some("v1.0.10")).unwrap_err();
-        assert!(error.ends_with(&format!("updated formula exceeds {MAX_FORMULA_BYTES} bytes")));
+        let error = update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.0.10"),
+            None,
+            Some("v1.0.10"),
+        )
+        .unwrap_err();
+        assert!(error.ends_with(&format!(
+            "updated formula exceeds {MAX_FORMULA_BYTES} bytes"
+        )));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(dir.leftovers().is_empty());
     }
@@ -3458,7 +3706,15 @@ mod tests {
             let original = formula("1.0.0", &two('a', 'b'));
             let path = dir.write(&original);
             assert_eq!(
-                update(&dir.0, &path, &exact_two('c', 'd'), Some(candidate), None, None).unwrap_err(),
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two('c', 'd'),
+                    Some(candidate),
+                    None,
+                    None
+                )
+                .unwrap_err(),
                 "release version must be newer than the formula"
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -3475,7 +3731,15 @@ mod tests {
         let path = dir.write(&original);
         for (mac, linux) in [('c', 'a'), ('c', 'b'), ('a', 'd')] {
             assert_eq!(
-                update(&dir.0, &path, &exact_two(mac, linux), Some("1.0.1"), None, Some("v1.0.1")).unwrap_err(),
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two(mac, linux),
+                    Some("1.0.1"),
+                    None,
+                    Some("v1.0.1")
+                )
+                .unwrap_err(),
                 "a new release cannot reuse the previous release's checksums"
             );
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -3489,7 +3753,15 @@ mod tests {
         let path = dir.write(&original);
         let message = "checksums must be 64 lowercase hexadecimal digits";
         assert_eq!(
-            update(&dir.0, &path, &Checksums::Exact(BTreeMap::new()), None, Some("1.0.0"), Some("v1.0.0")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &Checksums::Exact(BTreeMap::new()),
+                None,
+                Some("1.0.0"),
+                Some("v1.0.0")
+            )
+            .unwrap_err(),
             message
         );
         for bad in [hex('A'), "a".repeat(63), "a".repeat(65), hex('g')] {
@@ -3497,26 +3769,56 @@ mod tests {
             map.insert(MAC_ARM.to_string(), hex('c'));
             map.insert(LINUX_INTEL.to_string(), bad);
             assert_eq!(
-                update(&dir.0, &path, &Checksums::Exact(map), None, Some("1.0.0"), Some("v1.0.0")).unwrap_err(),
+                update(
+                    &dir.0,
+                    &path,
+                    &Checksums::Exact(map),
+                    None,
+                    Some("1.0.0"),
+                    Some("v1.0.0")
+                )
+                .unwrap_err(),
                 message
             );
         }
         assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'c'), None, Some("1.0.0"), Some("v1.0.0")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'c'),
+                None,
+                Some("1.0.0"),
+                Some("v1.0.0")
+            )
+            .unwrap_err(),
             "duplicate checksums: each platform archive has its own sha256"
         );
         let mut missing = BTreeMap::new();
         missing.insert(MAC_ARM.to_string(), hex('c'));
-        assert!(update(&dir.0, &path, &Checksums::Exact(missing), None, Some("1.0.0"), Some("v1.0.0"))
-            .unwrap_err()
-            .contains("missing checksum for archive"));
+        assert!(update(
+            &dir.0,
+            &path,
+            &Checksums::Exact(missing),
+            None,
+            Some("1.0.0"),
+            Some("v1.0.0")
+        )
+        .unwrap_err()
+        .contains("missing checksum for archive"));
         let mut extra = BTreeMap::new();
         extra.insert(MAC_ARM.to_string(), hex('c'));
         extra.insert(LINUX_INTEL.to_string(), hex('d'));
         extra.insert("busbar-x86_64-apple-darwin.tar.gz".to_string(), hex('e'));
-        assert!(update(&dir.0, &path, &Checksums::Exact(extra), None, Some("1.0.0"), Some("v1.0.0"))
-            .unwrap_err()
-            .contains("unexpected archive"));
+        assert!(update(
+            &dir.0,
+            &path,
+            &Checksums::Exact(extra),
+            None,
+            Some("1.0.0"),
+            Some("v1.0.0")
+        )
+        .unwrap_err()
+        .contains("unexpected archive"));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
@@ -3539,7 +3841,15 @@ mod tests {
             );
             let path = dir.write(&source);
             assert_eq!(
-                update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.0.0"), Some("v1.0.0")).unwrap_err(),
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two('c', 'd'),
+                    None,
+                    Some("1.0.0"),
+                    Some("v1.0.0")
+                )
+                .unwrap_err(),
                 "formula has a malformed sha256 line (expected 64 lowercase hex digits)",
                 "{}",
                 line
@@ -3559,7 +3869,15 @@ mod tests {
         let path = dir.write(&source);
         let mut map = BTreeMap::new();
         map.insert(MAC_ARM.to_string(), hex('b'));
-        update(&dir.0, &path, &Checksums::Exact(map), None, Some("1.0.0"), Some("v1.0.0")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &Checksums::Exact(map),
+            None,
+            Some("1.0.0"),
+            Some("v1.0.0"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!(
@@ -3575,7 +3893,15 @@ mod tests {
         let dir = Dir::new("mode");
         let path = dir.write(&formula("1.0.0", &two('a', 'b')));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.0.0"), Some("v1.0.0")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            None,
+            Some("1.0.0"),
+            Some("v1.0.0"),
+        )
+        .unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
@@ -3646,13 +3972,26 @@ mod tests {
         );
         let sums_link = inside.0.join("SHA256SUMS");
         std::os::unix::fs::symlink(&outside_sums, &sums_link).unwrap();
-        assert!(matches!(
-            run_in(
-                &inside.0,
-                &args(&[ok.to_str().unwrap(), "--checksums", "SHA256SUMS"])
+        let err = run_in(
+            &inside.0,
+            &args(&[
+                ok.to_str().unwrap(),
+                "--expected-version",
+                "1.0.0",
+                "--release-tag",
+                "v1.0.0",
+                "--checksums",
+                "SHA256SUMS",
+            ]),
+        )
+        .unwrap_err();
+        match err {
+            Failure::Error(msg) => assert!(
+                msg.contains("symlink") || msg.contains("outside"),
+                "expected confinement error for symlinked manifest, got: {msg}"
             ),
-            Err(Failure::Error(_))
-        ));
+            other => panic!("expected Failure::Error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3662,10 +4001,23 @@ mod tests {
         let file = path.to_str().unwrap();
         let p1 = pair(MAC_ARM, 'c');
         let p2 = pair(LINUX_INTEL, 'd');
-        assert!(matches!(
-            run(&args(&[file, &p1, &p2])),
-            Err(Failure::Error(_))
-        ));
+        let err = run(&args(&[
+            file,
+            "--expected-version",
+            "1.0.0",
+            "--release-tag",
+            "v1.0.0",
+            &p1,
+            &p2,
+        ]))
+        .unwrap_err();
+        match err {
+            Failure::Error(msg) => assert!(
+                msg.contains("outside the working directory") || msg.contains("outside"),
+                "expected working-directory confinement error, got: {msg}"
+            ),
+            other => panic!("expected Failure::Error, got {other:?}"),
+        }
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             formula("1.0.0", &two('a', 'b'))
@@ -3715,8 +4067,13 @@ mod tests {
             Err(Failure::Error(_))
         ));
         assert_eq!(
-            run_in(&dir.0, &args(&[file, "--check-version", "1.0.1", "--release-tag", "v1.0.1"])),
-            Err(Failure::Usage("--release-tag cannot be combined with --check-version".to_string()))
+            run_in(
+                &dir.0,
+                &args(&[file, "--check-version", "1.0.1", "--release-tag", "v1.0.1"])
+            ),
+            Err(Failure::Usage(
+                "--release-tag cannot be combined with --check-version".to_string()
+            ))
         );
     }
 
@@ -3728,7 +4085,19 @@ mod tests {
         let p1 = pair(MAC_ARM, 'c');
         let p2 = pair(LINUX_INTEL, 'd');
         assert_eq!(
-            run_in(&dir.0, &args(&[file, "--version", "1.0.1", &p2, &p1, "--release-tag", "v1.0.1"])).unwrap(),
+            run_in(
+                &dir.0,
+                &args(&[
+                    file,
+                    "--version",
+                    "1.0.1",
+                    &p2,
+                    &p1,
+                    "--release-tag",
+                    "v1.0.1"
+                ])
+            )
+            .unwrap(),
             ""
         );
         assert_eq!(
@@ -3814,7 +4183,10 @@ mod tests {
         for caveats in samples {
             let dir = Dir::new("caveats");
             let insert = |source: String| {
-                source.replace("  on_linux do", &format!("  def caveats\n{caveats}  end\n  on_linux do"))
+                source.replace(
+                    "  on_linux do",
+                    &format!("  def caveats\n{caveats}  end\n  on_linux do"),
+                )
             };
             let original = insert(formula("1.5.5", &two('a', 'b')));
             let path = dir.write(&original);
@@ -3823,7 +4195,15 @@ mod tests {
                 run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
                 "newer\n"
             );
-            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                Some("1.5.6"),
+                None,
+                Some("v1.5.6"),
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(path).unwrap(),
                 insert(formula("1.5.6", &two('c', 'd')))
@@ -3868,12 +4248,28 @@ mod tests {
             run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
             "newer\n"
         );
-        update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            None,
+            Some("1.5.5"),
+            Some("v1.5.5"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             insert(formula("1.5.5", &two('c', 'd')))
         );
-        update(&dir.0, &path, &exact_two('e', 'f'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('e', 'f'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             insert(formula("1.5.6", &two('e', 'f')))
@@ -3899,7 +4295,18 @@ mod tests {
             let original = source.replace("  on_linux do", &format!("  {setter}\n  on_linux do"));
             assert!(is_newer(&original, "1.5.6").is_err(), "{setter}");
             let path = dir.write(&original);
-            assert!(update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).is_err(), "{setter}");
+            assert!(
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two('c', 'd'),
+                    None,
+                    Some("1.5.5"),
+                    Some("v1.5.5")
+                )
+                .is_err(),
+                "{setter}"
+            );
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
     }
@@ -3971,7 +4378,10 @@ mod tests {
                 &format!("  {statement}\n  version \"1.5.5\""),
             );
             assert!(is_newer(&with_statement, "1.5.6").unwrap(), "{statement}");
-            assert_eq!(verify_formula(&with_statement).unwrap(), [MAC_ARM, LINUX_INTEL]);
+            assert_eq!(
+                verify_formula(&with_statement).unwrap(),
+                [MAC_ARM, LINUX_INTEL]
+            );
         }
     }
 
@@ -4000,7 +4410,10 @@ mod tests {
                 &format!("  {statement}\n  version \"1.5.5\""),
             );
             assert!(is_newer(&with_statement, "1.5.6").unwrap(), "{statement}");
-            assert_eq!(verify_formula(&with_statement).unwrap(), [MAC_ARM, LINUX_INTEL]);
+            assert_eq!(
+                verify_formula(&with_statement).unwrap(),
+                [MAC_ARM, LINUX_INTEL]
+            );
         }
     }
 
@@ -4037,7 +4450,10 @@ mod tests {
         for body in test_bodies {
             let dir = Dir::new("ruby-slash");
             let insert = |source: String| {
-                source.replace("  on_linux do", &format!("  test do\n{body}  end\n  on_linux do"))
+                source.replace(
+                    "  on_linux do",
+                    &format!("  test do\n{body}  end\n  on_linux do"),
+                )
             };
             let path = dir.write(&insert(formula("1.5.5", &two('a', 'b'))));
             let file = path.to_str().unwrap();
@@ -4045,7 +4461,15 @@ mod tests {
                 run_in(&dir.0, &args(&[file, "--check-version", "1.5.6"])).unwrap(),
                 "newer\n"
             );
-            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                Some("1.5.6"),
+                None,
+                Some("v1.5.6"),
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(path).unwrap(),
                 insert(formula("1.5.6", &two('c', 'd')))
@@ -4081,7 +4505,15 @@ mod tests {
         let original = insert(formula("1.5.5", &two('a', 'b')));
         assert!(is_newer(&original, "1.5.6").unwrap());
         let path = dir.write(&original);
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             insert(formula("1.5.6", &two('c', 'd')))
@@ -4110,12 +4542,23 @@ mod tests {
             format!("{body}  def half_again(\n    size\n  ) = size /2\nend\n")
         };
         assert!(is_newer(&with_endless, "1.5.6").unwrap());
-        assert_eq!(verify_formula(&with_endless).unwrap(), [MAC_ARM, LINUX_INTEL]);
+        assert_eq!(
+            verify_formula(&with_endless).unwrap(),
+            [MAC_ARM, LINUX_INTEL]
+        );
 
         let original = insert(formula("1.5.5", &two('a', 'b')));
         assert!(is_newer(&original, "1.5.6").unwrap());
         let path = dir.write(&original);
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             insert(formula("1.5.6", &two('c', 'd')))
@@ -4133,7 +4576,15 @@ mod tests {
             assert_eq!(formula_version(&original).unwrap(), Some("1.5.5"));
             assert!(is_newer(&original, "1.5.10").unwrap());
             let path = dir.write(&original);
-            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.10"), None, Some("v1.5.10")).unwrap();
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                Some("1.5.10"),
+                None,
+                Some("v1.5.10"),
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(path).unwrap(),
                 with_spacing("1.5.10", &two('c', 'd'))
@@ -4149,7 +4600,15 @@ mod tests {
         let expected = "unterminated Ruby regex literal";
         assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
         assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5")
+            )
+            .unwrap_err(),
             expected
         );
         assert_eq!(fs::read_to_string(path).unwrap(), original);
@@ -4174,7 +4633,9 @@ mod tests {
             );
             let path = dir.write(&original);
             update(&dir.0, &path, &exact_two('c', 'd'), None, None, None).unwrap();
-            let expected = original.replace(&hex('a'), &hex('c')).replace(&hex('b'), &hex('d'));
+            let expected = original
+                .replace(&hex('a'), &hex('c'))
+                .replace(&hex('b'), &hex('d'));
             assert_eq!(fs::read_to_string(path).unwrap(), expected);
         }
     }
@@ -4197,9 +4658,21 @@ mod tests {
             let original = format!("{literal}\n# don't\n{}", formula("1.5.5", &two('a', 'b')));
             let path = dir.write(&original);
             let expected = "unsupported Ruby interpolation";
-            assert_eq!(verify_formula(&original).unwrap_err(), expected, "{literal}");
             assert_eq!(
-                update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+                verify_formula(&original).unwrap_err(),
+                expected,
+                "{literal}"
+            );
+            assert_eq!(
+                update(
+                    &dir.0,
+                    &path,
+                    &exact_two('c', 'd'),
+                    None,
+                    Some("1.5.5"),
+                    Some("v1.5.5")
+                )
+                .unwrap_err(),
                 expected,
                 "{literal}"
             );
@@ -4215,7 +4688,15 @@ mod tests {
         let expected = "unterminated Ruby percent literal";
         assert_eq!(is_newer(&original, "1.5.6").unwrap_err(), expected);
         assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5")
+            )
+            .unwrap_err(),
             expected
         );
         assert_eq!(fs::read_to_string(path).unwrap(), original);
@@ -4249,7 +4730,15 @@ mod tests {
         let original = insert(formula("1.5.5", &two('a', 'b')));
         assert!(is_newer(&original, "1.5.6").unwrap());
         let path = dir.write(&original);
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
             insert(formula("1.5.6", &two('c', 'd')))
@@ -4289,11 +4778,22 @@ mod tests {
     #[test]
     fn unterminated_heredoc_rejects_version_checks_and_updates() {
         let dir = Dir::new("unterminated");
-        let original = formula("1.5.5", &two('a', 'b')).replace("  on_linux do", "  <<~MISSING\n  on_linux do");
+        let original = formula("1.5.5", &two('a', 'b'))
+            .replace("  on_linux do", "  <<~MISSING\n  on_linux do");
         let path = dir.write(&original);
-        assert!(is_newer(&original, "1.5.6").unwrap_err().contains("unterminated Ruby heredoc"));
-        assert!(update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5"))
-            .unwrap_err().contains("unterminated Ruby heredoc"));
+        assert!(is_newer(&original, "1.5.6")
+            .unwrap_err()
+            .contains("unterminated Ruby heredoc"));
+        assert!(update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            None,
+            Some("1.5.5"),
+            Some("v1.5.5")
+        )
+        .unwrap_err()
+        .contains("unterminated Ruby heredoc"));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
@@ -4308,14 +4808,28 @@ mod tests {
             r#"depends_on "arch": :x86_64"#,
             "depends_on 'arch': :x86_64",
         ] {
-            let source = original.replace("    on_intel do\n", &format!("    on_intel do\n      {dependency}\n"));
+            let source = original.replace(
+                "    on_intel do\n",
+                &format!("    on_intel do\n      {dependency}\n"),
+            );
             assert_eq!(verify_formula(&source).unwrap(), [MAC_ARM, LINUX_INTEL]);
             let dir = Dir::new("arch-dependency");
             let path = dir.write(&source);
-            update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                Some("1.5.6"),
+                None,
+                Some("v1.5.6"),
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(path).unwrap(),
-                formula("1.5.6", &two('c', 'd')).replace("    on_intel do\n", &format!("    on_intel do\n      {dependency}\n"))
+                formula("1.5.6", &two('c', 'd')).replace(
+                    "    on_intel do\n",
+                    &format!("    on_intel do\n      {dependency}\n")
+                )
             );
         }
         for dependency in [
@@ -4334,9 +4848,13 @@ mod tests {
             "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/{LINUX_INTEL}\"\n      sha256 \"{}\"\n      depends_on arch: :ARCH\n    end\n  end\nend\n",
             hex('a')
         );
-        assert_eq!(verify_formula(&template.replace(":ARCH", ":x86_64")).unwrap(), [LINUX_INTEL]);
+        assert_eq!(
+            verify_formula(&template.replace(":ARCH", ":x86_64")).unwrap(),
+            [LINUX_INTEL]
+        );
         assert!(verify_formula(&template.replace(":ARCH", ":arm64"))
-            .unwrap_err().contains("excludes active target Linux/X86_64"));
+            .unwrap_err()
+            .contains("excludes active target Linux/X86_64"));
     }
 
     #[test]
@@ -4348,7 +4866,15 @@ mod tests {
         );
         let path = dir.write(&original);
         assert_eq!(
-            update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5")
+            )
+            .unwrap_err(),
             "platform requirement excludes active target Linux/X86_64: depends_on :arch => :arm64"
         );
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -4365,7 +4891,15 @@ mod tests {
         };
         let path = dir.write("");
         fs::write(&path, with_data("1.5.5", &two('a', 'b'))).unwrap();
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.5.6"), None, Some("v1.5.6")).unwrap();
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.5.6"),
+            None,
+            Some("v1.5.6"),
+        )
+        .unwrap();
         assert_eq!(fs::read(path).unwrap(), with_data("1.5.6", &two('c', 'd')));
     }
 
@@ -4376,8 +4910,19 @@ mod tests {
         let path = dir.write_named(".set-shas.lock", &original);
         let before = fs::metadata(&path).unwrap();
 
-        let err = update(&dir.0, &path, &exact_two('c', 'd'), None, Some("1.5.5"), Some("v1.5.5")).unwrap_err();
-        assert!(err.contains("cannot update the directory lock file"), "{err}");
+        let err = update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            None,
+            Some("1.5.5"),
+            Some("v1.5.5"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot update the directory lock file"),
+            "{err}"
+        );
         let after = fs::metadata(&path).unwrap();
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
@@ -4399,7 +4944,10 @@ mod tests {
             let dir = Dir::new("concurrent-edit");
             let original = formula("1.0.0", &two('a', 'b'));
             let path = dir.write(&original);
-            let handle = Root::open(&dir.0).unwrap().confine_for_update(&path).unwrap();
+            let handle = Root::open(&dir.0)
+                .unwrap()
+                .confine_for_update(&path)
+                .unwrap();
             let lock = handle.lock().unwrap();
             let input = handle.open_for_update(&lock).unwrap();
             let snapshot = handle.read_bytes(&input, MAX_FORMULA_BYTES).unwrap();
@@ -4446,7 +4994,8 @@ mod tests {
             None,
             Some("v1.0.1"),
             Some(name)
-        ).is_err());
+        )
+        .is_err());
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
         assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel);
         fs::remove_file(sentinel_path).unwrap();
@@ -4503,7 +5052,10 @@ mod tests {
 
         assert_eq!(confined.read().unwrap(), "original");
         confined.replace("replacement").unwrap();
-        assert_eq!(fs::read_to_string(moved.join("busbar.rb")).unwrap(), "replacement");
+        assert_eq!(
+            fs::read_to_string(moved.join("busbar.rb")).unwrap(),
+            "replacement"
+        );
         assert_eq!(fs::read_to_string(target).unwrap(), "external");
         assert!(confine(&inside.0, Path::new("sub/busbar.rb")).is_err());
     }
@@ -4527,8 +5079,14 @@ mod tests {
             ("busbar.rb", "original formula"),
             ("SHA256SUMS", "original manifest"),
         ] {
-            assert_eq!(root.confine(Path::new(name)).unwrap().read().unwrap(), contents);
-            assert_eq!(root.confine(&moved.join(name)).unwrap().read().unwrap(), contents);
+            assert_eq!(
+                root.confine(Path::new(name)).unwrap().read().unwrap(),
+                contents
+            );
+            assert_eq!(
+                root.confine(&moved.join(name)).unwrap().read().unwrap(),
+                contents
+            );
             assert!(root.confine(&root_path.join(name)).is_err());
         }
     }
@@ -4538,8 +5096,19 @@ mod tests {
         let dir = Dir::new("long-basename");
         let name = format!("{}.rb", "a".repeat(252));
         let path = dir.write_named(&name, &formula("1.0.0", &two('a', 'b')));
-        update(&dir.0, &path, &exact_two('c', 'd'), Some("1.0.1"), None, Some("v1.0.1")).unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), formula("1.0.1", &two('c', 'd')));
+        update(
+            &dir.0,
+            &path,
+            &exact_two('c', 'd'),
+            Some("1.0.1"),
+            None,
+            Some("v1.0.1"),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            formula("1.0.1", &two('c', 'd'))
+        );
     }
 
     #[test]
@@ -4570,7 +5139,10 @@ mod tests {
                 &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')),
             );
             let other = dir.write_named("busbar-admin.rb", "");
-            let handle = Root::open(&dir.0).unwrap().confine_for_update(&path).unwrap();
+            let handle = Root::open(&dir.0)
+                .unwrap()
+                .confine_for_update(&path)
+                .unwrap();
             let lock = confine(&dir.0, &other).unwrap().lock().unwrap();
             let root = dir.0.clone();
             let (contended_tx, contended_rx) = mpsc::channel();
@@ -4637,12 +5209,15 @@ mod tests {
             1,
         );
         for invalid in [split, excluded] {
-            assert!(verify_formula(&invalid).unwrap_err().contains("excludes active target"));
+            assert!(verify_formula(&invalid)
+                .unwrap_err()
+                .contains("excludes active target"));
         }
 
         let (linux_blocks, install) = linux.split_once("  def install").unwrap();
         let (_, intel) = linux_blocks.split_once("    on_intel do\n").unwrap();
-        let missing = format!("{macos}  on_linux do\n    on_intel do\n{intel}  def install{install}");
+        let missing =
+            format!("{macos}  on_linux do\n    on_intel do\n{intel}  def install{install}");
         assert!(verify_formula(&missing)
             .unwrap_err()
             .contains("expected exactly one archive for Linux/Arm64, found 0"));
@@ -4659,7 +5234,10 @@ mod tests {
             .replace("on_linux do", "if ((OS.linux?))")
             .replace("on_arm do", "if Hardware::CPU.arm?")
             .replace("on_intel do", "if Hardware::CPU.intel?");
-        assert_eq!(verify_formula(&predicates).unwrap(), verify_formula(source).unwrap());
+        assert_eq!(
+            verify_formula(&predicates).unwrap(),
+            verify_formula(source).unwrap()
+        );
     }
 
     #[test]
@@ -4712,7 +5290,15 @@ mod tests {
         assert_eq!(
             run_in(
                 &dir.0,
-                &args(&["busbar.rb", &mac, &linux, "--expected-version", "1.5.5", "--release-tag", "v1.5.5"])
+                &args(&[
+                    "busbar.rb",
+                    &mac,
+                    &linux,
+                    "--expected-version",
+                    "1.5.5",
+                    "--release-tag",
+                    "v1.5.5"
+                ])
             ),
             Ok(String::new())
         );
@@ -4835,15 +5421,26 @@ mod tests {
 
         dir.write(&original.replace("  version \"1.5.5\"\n", ""));
         assert_eq!(
-            run_in(&dir.0, &args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"])),
+            run_in(
+                &dir.0,
+                &args(&["busbar.rb", "--check-shas", "--checksums", "SHA256SUMS"])
+            ),
             Ok(String::new())
         );
         for mode in [None, Some("--check-shas")] {
-            let mut arguments = args(&["busbar.rb", "--checksums", "SHA256SUMS", "--release-tag", "v1.5.5"]);
+            let mut arguments = args(&[
+                "busbar.rb",
+                "--checksums",
+                "SHA256SUMS",
+                "--release-tag",
+                "v1.5.5",
+            ]);
             arguments.extend(mode.map(str::to_owned));
             assert_eq!(
                 run_in(&dir.0, &arguments),
-                Err(Failure::Error("--release-tag requires a versioned formula".to_string()))
+                Err(Failure::Error(
+                    "--release-tag requires a versioned formula".to_string()
+                ))
             );
         }
     }
@@ -4875,17 +5472,30 @@ mod tests {
             "release/SHA256SUMS",
             &format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('a'), hex('b')),
         );
-        let permissions = RestorePermissions([dir.0.clone(), dir.0.join("Formula"), dir.0.join("release")]);
+        let permissions =
+            RestorePermissions([dir.0.clone(), dir.0.join("Formula"), dir.0.join("release")]);
         for path in &permissions.0 {
             fs::set_permissions(path, fs::Permissions::from_mode(0o111)).unwrap();
-            assert_eq!(fs::read_dir(path).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                fs::read_dir(path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
         }
 
         assert_eq!(
-            run_in(&dir.0, &args(&[
-                "Formula/tap.rb", "--check-shas", "--checksums", "release/SHA256SUMS",
-                "--expected-version", "1.5.5", "--release-tag", "v1.5.5",
-            ])),
+            run_in(
+                &dir.0,
+                &args(&[
+                    "Formula/tap.rb",
+                    "--check-shas",
+                    "--checksums",
+                    "release/SHA256SUMS",
+                    "--expected-version",
+                    "1.5.5",
+                    "--release-tag",
+                    "v1.5.5",
+                ])
+            ),
             Ok(String::new())
         );
     }
@@ -4976,7 +5586,10 @@ mod tests {
     fn cli_rejects_oversized_formula_and_manifest_before_parsing() {
         let dir = Dir::new("limits");
         let path = dir.write("invalid formula");
-        fs::File::create(&path).unwrap().set_len(MAX_FORMULA_BYTES + 1).unwrap();
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_FORMULA_BYTES + 1)
+            .unwrap();
         let file = path.to_str().unwrap();
         assert!(matches!(
             run_in(&dir.0, &args(&[file, "--check-version", "1.0.1"])),
@@ -4989,7 +5602,9 @@ mod tests {
             Err(Failure::Error(message)) if message.contains("input exceeds 16777216 bytes")
         ));
         let oversized_line = format!("{}  {}", hex('a'), "x".repeat(64 * 1024));
-        assert!(parse_checksums_file(&oversized_line).unwrap_err().contains("line exceeds"));
+        assert!(parse_checksums_file(&oversized_line)
+            .unwrap_err()
+            .contains("line exceeds"));
     }
 
     #[test]
@@ -5006,7 +5621,9 @@ mod tests {
         for index in 0..=65_536 {
             writeln!(manifest, "{sha}  asset-{index}").unwrap();
         }
-        assert!(parse_checksums_file(&manifest).unwrap_err().contains("exceeds 65536 entries"));
+        assert!(parse_checksums_file(&manifest)
+            .unwrap_err()
+            .contains("exceeds 65536 entries"));
     }
 
     #[test]
@@ -5041,8 +5658,11 @@ mod tests {
             .unwrap_err()
             .contains("unexpected end without matching block"));
 
-        let admin_src = include_str!("../tests/golden/3673c1f/after.rb")
-            .replacen("depends_on arch: :x86_64", "depends_on arch: :x86_64;", 1);
+        let admin_src = include_str!("../tests/golden/3673c1f/after.rb").replacen(
+            "depends_on arch: :x86_64",
+            "depends_on arch: :x86_64;",
+            1,
+        );
         verify_formula(&admin_src).unwrap();
         let admin_path = dir.0.join("busbar-admin.rb");
         fs::write(&admin_path, &admin_src).unwrap();
@@ -5073,18 +5693,28 @@ mod tests {
         let sums_name = OsString::from_vec(b"sums-\xff".to_vec());
         let path = dir.0.join(&formula_name);
         fs::write(&path, formula("1.0.0", &two('a', 'b'))).unwrap();
-        fs::write(dir.0.join(&sums_name), format!(
-            "{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')
-        )).unwrap();
+        fs::write(
+            dir.0.join(&sums_name),
+            format!("{}  {MAC_ARM}\n{}  {LINUX_INTEL}\n", hex('c'), hex('d')),
+        )
+        .unwrap();
 
         let mut inline = OsString::from("--checksums=");
         inline.push(sums_name);
         run_in_os(
             &dir.0,
-            &[formula_name.clone(), inline, "--expected-version=1.0.0".into(), "--release-tag=v1.0.0".into()],
+            &[
+                formula_name.clone(),
+                inline,
+                "--expected-version=1.0.0".into(),
+                "--release-tag=v1.0.0".into(),
+            ],
         )
         .unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), formula("1.0.0", &two('c', 'd')));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            formula("1.0.0", &two('c', 'd'))
+        );
 
         let bad_text = OsString::from_vec(vec![0xff]);
         assert!(matches!(
@@ -5104,7 +5734,8 @@ mod tests {
             .unwrap_err()
             .contains("unclosed Ruby parenthesis"));
 
-        let unclosed_bracket = busbar_src.replacen("def install", "def install\n    args = [\"a\"", 1);
+        let unclosed_bracket =
+            busbar_src.replacen("def install", "def install\n    args = [\"a\"", 1);
         assert!(verify_formula(&unclosed_bracket)
             .unwrap_err()
             .contains("unclosed Ruby bracket"));
@@ -5138,7 +5769,8 @@ mod tests {
         );
 
         let admin_src = include_str!("../../../Formula/busbar-admin.rb");
-        let wrong_admin_repo = admin_src.replacen("GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin", 1);
+        let wrong_admin_repo =
+            admin_src.replacen("GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin", 1);
         fs::write(dir.0.join("Formula/busbar-admin.rb"), &wrong_admin_repo).unwrap();
         let admin_ver = formula_version(admin_src).unwrap().unwrap();
         let mut admin_sums = String::new();
@@ -5182,7 +5814,8 @@ mod tests {
             "unexpected error for lowercase path: {err_lower:?}"
         );
 
-        let broken_ruby = busbar_src.replacen("bin.install \"busbar\"", "bin.install \"busbar\",", 1);
+        let broken_ruby =
+            busbar_src.replacen("bin.install \"busbar\"", "bin.install \"busbar\",", 1);
         fs::write(dir.0.join("Formula/busbar.rb"), &broken_ruby).unwrap();
         let err_syntax = run_in_os(
             &dir.0,

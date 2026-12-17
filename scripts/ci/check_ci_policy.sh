@@ -159,6 +159,9 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
     }
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
+    if (in_variables && key == "BUSBAR_POOL_SUFFIX") {
+        fail("retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX")
+    }
     policy = !in_variables && (parent == "job" || parent == "default")
     in_variables = in_variables || key == "variables"
     role = "other"

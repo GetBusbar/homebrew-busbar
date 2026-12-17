@@ -364,6 +364,17 @@ YAML
 reject 'unparseable top-level mapping' <<'YAML'
 build:linux:tags:native
 YAML
+reject 'retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX' <<'YAML'
+job:
+  timeout: 3h
+  variables: {DISPATCH_REUSE: "off", BUSBAR_POOL_SUFFIX: "-protected"}
+YAML
+reject 'retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX' <<'YAML'
+variables:
+  BUSBAR_POOL_SUFFIX: ""
+job:
+  timeout: 3h
+YAML
 sh "$checker" /dev/stdin <<'YAML'
 .template:
   script: echo ok
