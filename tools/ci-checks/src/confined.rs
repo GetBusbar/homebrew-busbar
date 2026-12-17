@@ -137,17 +137,30 @@ impl Confined {
         format!("{}: {}", self.path.display(), error)
     }
 
-    fn open_regular(&self, name: &CStr, flags: c_int) -> Result<File> {
-        let file = open_at(&self.parent, name, flags | O_NONBLOCK).map_err(|e| self.error(e))?;
+    fn lock_path(&self) -> PathBuf {
+        let lock_name = Path::new(".set-shas.lock");
+        match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(lock_name),
+            _ => lock_name.to_path_buf(),
+        }
+    }
+
+    fn open_regular(&self, name: &CStr, path: &Path, flags: c_int) -> Result<File> {
+        let file = open_at(&self.parent, name, flags | O_NONBLOCK)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         // File::metadata uses fstat on the open descriptor.
-        if !file.metadata().map_err(|e| self.error(e))?.is_file() {
-            return Err(format!("{}: not a regular file", self.path.display()));
+        if !file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .is_file()
+        {
+            return Err(format!("{}: not a regular file", path.display()));
         }
         Ok(file)
     }
 
     pub(crate) fn open(&self) -> Result<File> {
-        self.open_regular(&self.name, O_RDONLY)
+        self.open_regular(&self.name, &self.path, O_RDONLY)
     }
 
     pub fn read(&self) -> Result<String> {
@@ -185,7 +198,8 @@ impl Confined {
     pub(crate) fn lock(&self) -> Result<File> {
         // Keep one lock inode per parent directory so different spellings of a
         // formula on a case-insensitive filesystem serialize through the same file.
-        let lock = self.open_regular(c".set-shas.lock", O_RDWR | O_CREAT)?;
+        let lock_path = self.lock_path();
+        let lock = self.open_regular(c".set-shas.lock", &lock_path, O_RDWR | O_CREAT)?;
         #[cfg(test)]
         if let Some(notify) = LOCK_CONTENDED.with(|hook| hook.take()) {
             assert!(matches!(
@@ -503,6 +517,44 @@ mod tests {
         assert!(
             err.contains("not a regular file"),
             "expected FIFO rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn lock_errors_name_lock_file_instead_of_formula() {
+        let dir = TempDir::new("lock-error");
+        let formula_dir = dir.0.join("Formula");
+        fs::create_dir(&formula_dir).expect("mkdir Formula");
+        fs::write(
+            formula_dir.join("busbar.rb"),
+            "class Busbar < Formula\nend\n",
+        )
+        .expect("write");
+
+        let lock_dir = formula_dir.join(".set-shas.lock");
+        fs::create_dir(&lock_dir).expect("mkdir lock");
+        let root = Root::open(&dir.0).expect("open root");
+        let confined = root
+            .confine_for_update(Path::new("Formula/busbar.rb"))
+            .expect("confine formula");
+        let err = confined.lock().unwrap_err();
+        assert!(
+            err.contains(".set-shas.lock") && !err.contains("busbar.rb"),
+            "expected directory lock error to name .set-shas.lock, got: {err}"
+        );
+        fs::remove_dir(&lock_dir).expect("rmdir lock");
+
+        let status = Command::new("mkfifo")
+            .arg(&lock_dir)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = confined.lock().unwrap_err();
+        assert!(
+            err.contains(".set-shas.lock")
+                && err.contains("not a regular file")
+                && !err.contains("busbar.rb"),
+            "expected FIFO lock error to name .set-shas.lock, got: {err}"
         );
     }
 }
