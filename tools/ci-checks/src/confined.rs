@@ -445,3 +445,64 @@ impl Root {
 pub fn confine(root: &Path, path: &Path) -> Result<Confined> {
     Root::open(root)?.confine(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "set-shas-confined-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn non_regular_directory_and_fifo_are_rejected_without_blocking() {
+        let dir = TempDir::new("non-regular");
+        fs::create_dir(dir.0.join("subdir")).expect("mkdir");
+        let err = confine(&dir.0, Path::new("subdir")).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected directory rejection, got: {err}"
+        );
+
+        let fifo = dir.0.join("pipe-sums");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.0.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(confine(&root, Path::new("pipe-sums")));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO open must not block without writer");
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "expected FIFO rejection, got: {err}"
+        );
+    }
+}

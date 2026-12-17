@@ -662,7 +662,7 @@ end
 
 path, release_repo = ARGV
 begin
-  source = File.read(path)
+  source = File.read(path, encoding: "UTF-8")
   tree = Ripper.sexp(source)
   raise "could not parse Ruby" unless tree
 
