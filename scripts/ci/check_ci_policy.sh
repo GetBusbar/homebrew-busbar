@@ -483,10 +483,15 @@ BEGIN {
     }
     if (tag_indent >= 0 && !block_tags) fail("tags must be a flow list or block list")
     tag_indent = -1
-    parent = block_parent(indent)
-    if (s ~ /^-[[:space:]]+/) {
+    if (s ~ /^-([[:space:]]+|$)/) {
+        while (block_depth && block_key_indent[block_depth] > indent) block_depth--
         parent = "other"
         dash_indent = indent
+        if (!block_depth || block_key_indent[block_depth] < dash_indent || block_role[block_depth] != "other") {
+            block_key_indent[++block_depth] = dash_indent
+            block_role[block_depth] = "other"
+        }
+        if (s == "-") next
         match(s,/^-[[:space:]]+/)
         indent += RLENGTH
         s = substr(s,RLENGTH+1)
@@ -499,6 +504,8 @@ BEGIN {
             scalar_quote = substr(s,1,1)
             next
         }
+    } else {
+        parent = block_parent(indent)
     }
     if (substr(s,1,1) == "{") {
         start_flow_map(substr(s,2), variables_indent >= 0, parent)
