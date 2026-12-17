@@ -5995,7 +5995,7 @@ mod tests {
             &dir.0,
             &[
                 "Formula/busbar.rb",
-                bumped_ver,
+                &format!("--version={bumped_ver}"),
                 "--checksums=busbar-new.sums",
                 &format!("--release-tag=v{bumped_ver}"),
             ],
