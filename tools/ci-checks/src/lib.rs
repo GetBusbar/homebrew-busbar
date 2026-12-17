@@ -809,8 +809,8 @@ impl LocalScopes<'_> {
         // The operator can share a line with a do or end whose events have
         // yet to be applied to the persistent scopes. Incrementally fold completed
         // statements (before each `;`) once per line so long single lines stay O(L).
-        let apply_events = |blocks: &mut Vec<LocalBlock>, events: &[BlockEvent]| {
-            for &event in events {
+        let apply_events = |blocks: &mut Vec<LocalBlock>, events: &mut Vec<BlockEvent>| {
+            for event in events.drain(..) {
                 match event {
                     BlockEvent::Alternate => {}
                     BlockEvent::Open(kind) => blocks.push(LocalBlock::new(kind, line_start)),
@@ -849,7 +849,7 @@ impl LocalScopes<'_> {
                         &keywords[cache.done_kws..kw_end],
                         &mut seg_events,
                     );
-                    apply_events(&mut cache.blocks, &seg_events);
+                    apply_events(&mut cache.blocks, &mut seg_events);
                     cache.cursor = seg_end + 1;
                     cache.done_seps += 1;
                     cache.done_kws = kw_end;
@@ -868,7 +868,7 @@ impl LocalScopes<'_> {
                 &cache_borrow.blocks
             } else {
                 temp_blocks = cache_borrow.blocks.clone();
-                apply_events(&mut temp_blocks, &tail_events);
+                apply_events(&mut temp_blocks, &mut tail_events);
                 &temp_blocks
             }
         };
@@ -5954,7 +5954,7 @@ mod tests {
 
     #[test]
     fn getbusbar_download_base_accepted_for_busbar_and_rejected_for_admin() {
-        let dir = TempDir::new("getbusbar-base");
+        let dir = Dir::new("getbusbar-base");
         fs::create_dir(dir.0.join("Formula")).unwrap();
         let busbar_src = include_str!("../../../Formula/busbar.rb").replacen(
             "https://github.com/GetBusbar/busbar/releases/download/v#{version}",
