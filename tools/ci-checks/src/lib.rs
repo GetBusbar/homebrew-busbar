@@ -1017,10 +1017,16 @@ fn constant_write_api(name: &str) -> bool {
 
 fn unmodeled_base_expression(expression: &str) -> bool {
     expression.trim() != "BASE"
-        && expression.split(|c| !identifier_char(c)).any(|name| {
-            matches!(name, "BASE" | "url" | "sha256" | "version" | "depends_on")
-                || constant_write_api(name)
-        })
+        && expression
+            .split(|c| !identifier_char(c))
+            .any(|name| name == "BASE" || constant_write_api(name))
+}
+
+fn unmodeled_heredoc_expression(expression: &str) -> bool {
+    unmodeled_base_expression(expression)
+        || expression
+            .split(|c| !identifier_char(c))
+            .any(|name| matches!(name, "url" | "sha256" | "version" | "depends_on"))
 }
 
 fn unmodeled_base_in_heredoc(body: &str) -> bool {
@@ -1036,12 +1042,12 @@ fn unmodeled_base_in_heredoc(body: &str) -> bool {
         let tail = &body[offset + 2..];
         match tail.find(['{', '}', '\'', '"', '`', '#']) {
             Some(end) if tail.as_bytes()[end] == b'}' => {
-                if unmodeled_base_expression(&tail[..end]) {
+                if unmodeled_heredoc_expression(&tail[..end]) {
                     return true;
                 }
             }
             // A nested or quoted expression can contain its own closing braces.
-            _ => return unmodeled_base_expression(tail),
+            _ => return unmodeled_heredoc_expression(tail),
         }
     }
     false
