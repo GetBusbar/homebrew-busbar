@@ -636,4 +636,17 @@ sed 's@#{BASE}/busbar-aarch64-apple-darwin.tar.gz@https://github.com/evil/busbar
 reject 'url not under #{BASE}'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
+admin_version=$(ruby -rripper -e '
+  tree = Ripper.sexp(File.read(ARGV.fetch(0), encoding: "UTF-8"))
+  formula = tree[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
+  cmd = formula.dig(3, 1).find { |node| node[0] == :command && node.dig(1, 1) == "version" }
+  val = cmd&.dig(2, 1, 0, 1, 1, 1)
+  abort "FAIL: could not extract admin version" unless val
+  puts val
+' Formula/busbar-admin.rb)
+sed "s/v#{version}-aarch64-apple-darwin/v${admin_version}-aarch64-apple-darwin/" Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+! cmp -s Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb" || { echo "FAIL: hard-coded-release fixture did not modify Formula/busbar-admin.rb" >&2; exit 1; }
+reject 'hard-coded release in url'
+cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
+
 echo "check_formulae self-test OK"

@@ -419,4 +419,50 @@ job: {timeout: 3h}
 build:linux: {tags: ["native"], timeout: 3h}
 "quoted:key": {"timeout":3h}
 YAML
+reject 'expected a literal runner tag' <<'YAML'
+job:
+  timeout: 3h
+  tags:
+    - native
+    -
+      native-protected
+YAML
+reject 'extends must name literal jobs or templates' <<'YAML'
+.template: {timeout: 3h}
+job:
+  extends:
+    - .template
+    -
+      .missing
+YAML
+reject 'job job requires an explicit or inherited timeout' <<'YAML'
+default:
+  timeout: 3h
+job:
+  inherit:
+    default:
+      - retry
+      -
+        timeout
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+default:
+  &d {tags: [native-protected]}
+job:
+  timeout: 3h
+  script: make
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+default:
+  !!map {tags: [native-protected]}
+job:
+  timeout: 3h
+  script: make
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  !<tag:yaml.org,2002:map> {tags: [native-protected]}
+  timeout: 3h
+  script: make
+YAML
 echo "check_ci_policy self-test OK"

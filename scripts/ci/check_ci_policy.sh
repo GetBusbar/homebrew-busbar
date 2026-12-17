@@ -426,7 +426,7 @@ BEGIN {
     }
     if (explicit_mapping(s)) next
     if (extends_indent >= 0) {
-        if (indent >= extends_indent && s ~ /^-[[:space:]]/) {
+        if (indent >= extends_indent && s ~ /^-([[:space:]]|$)/) {
             extends_item(substr(s,2), indent)
             next
         }
@@ -444,7 +444,7 @@ BEGIN {
         extends_indent = -1
     }
     if (inherit_list_indent >= 0) {
-        if (indent >= inherit_list_indent && s ~ /^-[[:space:]]/) {
+        if (indent >= inherit_list_indent && s ~ /^-([[:space:]]|$)/) {
             inherit_item(substr(s,2))
             next
         }
@@ -467,7 +467,7 @@ BEGIN {
         fail("missing timeout value")
         timeout_indent = -1
     }
-    if (tag_indent >= 0 && indent >= tag_indent && s ~ /^-[[:space:]]/) {
+    if (tag_indent >= 0 && indent >= tag_indent && s ~ /^-([[:space:]]|$)/) {
         tag_item(substr(s,2))
         block_tags = 1
         next
@@ -507,8 +507,9 @@ BEGIN {
     } else {
         parent = block_parent(indent)
     }
-    if (substr(s,1,1) == "{") {
-        start_flow_map(substr(s,2), variables_indent >= 0, parent)
+    value = properties(s)
+    if (substr(value,1,1) == "{") {
+        start_flow_map(substr(value,2), variables_indent >= 0, parent)
     } else mapping(s, indent, 0, variables_indent >= 0, parent)
 }
 END {

@@ -813,6 +813,7 @@ impl LocalScopes<'_> {
         &self,
         name: &str,
         line_start: usize,
+        code_start: usize,
         prefix: &str,
         separators: &[usize],
         keywords: &[(usize, BlockKeyword)],
@@ -858,7 +859,7 @@ impl LocalScopes<'_> {
                 cache.line_start = line_start;
                 cache.done_seps = 0;
                 cache.done_kws = 0;
-                cache.cursor = 0;
+                cache.cursor = code_start;
                 cache.base_len = self.blocks.len();
                 cache.delta.clear();
                 cache.tail_head_done = false;
@@ -1381,6 +1382,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         continue;
                     }
                 }
+                let code_start = if continued_literal {
+                    resumed_at.unwrap_or(i)
+                } else {
+                    0
+                };
                 let is_local = |name: &str| {
                     if def_header.is_some() {
                         method_locals.contains(name)
@@ -1389,6 +1395,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             || local_scopes.parameter_is_local(
                                 name,
                                 start,
+                                code_start,
                                 &line[..i],
                                 &separators,
                                 &block_keywords,
@@ -1499,6 +1506,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                             if !local_scopes.parameter_is_local(
                                 name,
                                 start,
+                                code_start,
                                 &line[..i],
                                 &separators,
                                 &block_keywords,
@@ -6524,5 +6532,18 @@ mod tests {
             .expect("FIFO open must not block");
         assert!(matches!(r1, Err(Failure::Error(ref msg)) if msg.contains("not a regular file")));
         assert!(matches!(r2, Err(Failure::Error(ref msg)) if msg.contains("not a regular file")));
+    }
+
+    #[test]
+    fn continued_literal_with_def_text_does_not_hide_outer_block_parameter() {
+        let mut source = formula("1.0.0", &two('a', 'b'))
+            .strip_suffix("end\n")
+            .expect("ends with end")
+            .to_string();
+        source.push_str(
+            "  def install\n    [4].each do |n|\n      puts \"a\ndef z\"; [1].each do |m| puts n /2; end\n    end\n    bin.install \"busbar\"\n  end\nend\n",
+        );
+        check_ruby_syntax(source.as_bytes()).unwrap();
+        verify_formula(&source).unwrap();
     }
 }
