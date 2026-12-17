@@ -167,7 +167,12 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
                     .to_string(),
             );
         }
-        if version_call && formula_body.is_some() {
+        if version_call
+            && (formula_body.is_some()
+                || events
+                    .iter()
+                    .any(|e| matches!(e, BlockEvent::Open(BlockKind::Formula))))
+        {
             if formula_body != Some((depth, brace_depth)) {
                 return Err("nested version declaration in the formula class body".to_string());
             }
@@ -765,7 +770,15 @@ struct LineBlockCache {
     done_seps: usize,
     done_kws: usize,
     cursor: usize,
-    blocks: Vec<LocalBlock>,
+    base_len: usize,
+    delta: Vec<LocalBlock>,
+    tail_head_done: bool,
+    tail_statement_start: usize,
+    tail_loop_header: bool,
+    tail_is_platform_block: bool,
+    tail_done_kws: usize,
+    tail_prefix_len: usize,
+    tail_delta: Vec<LocalBlock>,
 }
 
 #[derive(Default)]
@@ -807,35 +820,55 @@ impl LocalScopes<'_> {
             return false;
         }
         // The operator can share a line with a do or end whose events have
-        // yet to be applied to the persistent scopes. Incrementally fold completed
-        // statements (before each `;`) once per line so long single lines stay O(L).
-        let apply_events = |blocks: &mut Vec<LocalBlock>, events: &mut Vec<BlockEvent>| {
-            for event in events.drain(..) {
-                match event {
-                    BlockEvent::Alternate => {}
-                    BlockEvent::Open(kind) => blocks.push(LocalBlock::new(kind, line_start)),
-                    BlockEvent::Close => {
-                        blocks.pop();
+        // yet to be applied to the persistent scopes. Incrementally fold both
+        // completed `;`-separated statements and the open tail segment without
+        // cloning `self.blocks`, keeping long lines and deep nesting O(L).
+        let push_event =
+            |prefix_len: &mut usize, delta: &mut Vec<LocalBlock>, event: BlockEvent| match event {
+                BlockEvent::Alternate => {}
+                BlockEvent::Open(kind) => delta.push(LocalBlock::new(kind, line_start)),
+                BlockEvent::Close => {
+                    if delta.pop().is_none() {
+                        *prefix_len = prefix_len.saturating_sub(1);
                     }
                 }
-            }
+            };
+        let contains = |opener: &usize| {
+            self.parameters
+                .get(opener)
+                .is_some_and(|locals| locals.contains(name))
         };
-        let mut temp_blocks;
-        let cache_borrow;
-        let blocks: &[LocalBlock] = if keywords.is_empty() {
-            &self.blocks
-        } else {
-            {
-                let mut cache = self.line_cache.borrow_mut();
-                if !cache.initialized || cache.line_start != line_start {
-                    cache.initialized = true;
-                    cache.line_start = line_start;
-                    cache.done_seps = 0;
-                    cache.done_kws = 0;
-                    cache.cursor = 0;
-                    cache.blocks.clear();
-                    cache.blocks.extend_from_slice(&self.blocks);
+        let mut lexical_start = 0;
+        if keywords.is_empty() {
+            for block in self.blocks.iter().rev() {
+                match block {
+                    LocalBlock::Lexical(start) => {
+                        lexical_start = *start;
+                        break;
+                    }
+                    LocalBlock::Closure(opener) if contains(opener) => return true,
+                    _ => {}
                 }
+            }
+        } else {
+            let mut cache = self.line_cache.borrow_mut();
+            if !cache.initialized || cache.line_start != line_start {
+                cache.initialized = true;
+                cache.line_start = line_start;
+                cache.done_seps = 0;
+                cache.done_kws = 0;
+                cache.cursor = 0;
+                cache.base_len = self.blocks.len();
+                cache.delta.clear();
+                cache.tail_head_done = false;
+                cache.tail_statement_start = 0;
+                cache.tail_loop_header = false;
+                cache.tail_is_platform_block = false;
+                cache.tail_done_kws = 0;
+                cache.tail_prefix_len = cache.base_len;
+                cache.tail_delta.clear();
+            }
+            if cache.done_seps < separators.len() {
                 let mut seg_events = Vec::new();
                 while cache.done_seps < separators.len() {
                     let seg_end = separators[cache.done_seps];
@@ -849,43 +882,125 @@ impl LocalScopes<'_> {
                         &keywords[cache.done_kws..kw_end],
                         &mut seg_events,
                     );
-                    apply_events(&mut cache.blocks, &mut seg_events);
+                    let mut base_len = cache.base_len;
+                    for event in seg_events.drain(..) {
+                        push_event(&mut base_len, &mut cache.delta, event);
+                    }
+                    cache.base_len = base_len;
                     cache.cursor = seg_end + 1;
                     cache.done_seps += 1;
                     cache.done_kws = kw_end;
                 }
+                cache.tail_head_done = false;
+                cache.tail_done_kws = cache.done_kws;
+                cache.tail_prefix_len = cache.base_len + cache.delta.len();
+                cache.tail_delta.clear();
             }
-            cache_borrow = self.line_cache.borrow();
-            let mut tail_events = Vec::new();
-            block_events_segment(
-                prefix,
-                cache_borrow.cursor,
-                prefix.len(),
-                &keywords[cache_borrow.done_kws..],
-                &mut tail_events,
-            );
-            if tail_events.is_empty() {
-                &cache_borrow.blocks
-            } else {
-                temp_blocks = cache_borrow.blocks.clone();
-                apply_events(&mut temp_blocks, &mut tail_events);
-                &temp_blocks
-            }
-        };
-        let contains = |opener: &usize| {
-            self.parameters
-                .get(opener)
-                .is_some_and(|locals| locals.contains(name))
-        };
-        let mut lexical_start = 0;
-        for block in blocks.iter().rev() {
-            match block {
-                LocalBlock::Lexical(start) => {
-                    lexical_start = *start;
-                    break;
+            let tail_untrimmed = &prefix[cache.cursor..];
+            let tail_trimmed_start = tail_untrimmed.trim_start();
+            if !cache.tail_head_done && !tail_trimmed_start.is_empty() {
+                let statement = tail_trimmed_start.trim_end();
+                let statement_start = prefix.len() - tail_trimmed_start.len();
+                let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
+                let loop_header = matches!(first, "while" | "until" | "for");
+                let head_complete =
+                    tail_trimmed_start.len() > first.len() || cache.tail_done_kws < keywords.len();
+                if head_complete {
+                    cache.tail_head_done = true;
+                    cache.tail_statement_start = statement_start;
+                    cache.tail_loop_header = loop_header;
+                    cache.tail_is_platform_block = platform_block(statement).is_some();
+                    if loop_header
+                        || matches!(
+                            first,
+                            "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
+                        )
+                    {
+                        let kind = if is_formula_class(statement) {
+                            BlockKind::Formula
+                        } else if matches!(first, "class" | "module" | "def") {
+                            BlockKind::LexicalScope
+                        } else if let Some(frame) = platform_condition(statement) {
+                            BlockKind::Platform(frame)
+                        } else {
+                            BlockKind::Other
+                        };
+                        let mut tail_prefix_len = cache.tail_prefix_len;
+                        push_event(
+                            &mut tail_prefix_len,
+                            &mut cache.tail_delta,
+                            BlockEvent::Open(kind),
+                        );
+                        cache.tail_prefix_len = tail_prefix_len;
+                    }
                 }
-                LocalBlock::Closure(opener) if contains(opener) => return true,
-                _ => {}
+            }
+            if cache.tail_head_done && cache.tail_done_kws < keywords.len() {
+                let statement_start = cache.tail_statement_start;
+                let mut loop_header = cache.tail_loop_header;
+                let is_platform = cache.tail_is_platform_block;
+                let mut tail_prefix_len = cache.tail_prefix_len;
+                for &(offset, keyword) in &keywords[cache.tail_done_kws..] {
+                    if offset < statement_start {
+                        continue;
+                    }
+                    match keyword {
+                        BlockKeyword::Expression {
+                            loop_header: expression_loop,
+                        } if offset > statement_start => {
+                            push_event(
+                                &mut tail_prefix_len,
+                                &mut cache.tail_delta,
+                                BlockEvent::Open(BlockKind::Other),
+                            );
+                            loop_header |= expression_loop;
+                        }
+                        BlockKeyword::Do if loop_header => loop_header = false,
+                        BlockKeyword::Do if prefix[statement_start..offset].trim_end() != "def" => {
+                            let kind = if is_platform {
+                                BlockKind::Other
+                            } else {
+                                BlockKind::Closure(offset)
+                            };
+                            push_event(
+                                &mut tail_prefix_len,
+                                &mut cache.tail_delta,
+                                BlockEvent::Open(kind),
+                            );
+                        }
+                        BlockKeyword::End
+                            if prefix[statement_start..offset].trim_end() != "def" =>
+                        {
+                            push_event(
+                                &mut tail_prefix_len,
+                                &mut cache.tail_delta,
+                                BlockEvent::Close,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                cache.tail_loop_header = loop_header;
+                cache.tail_prefix_len = tail_prefix_len;
+                cache.tail_done_kws = keywords.len();
+            }
+            let base_take = cache.tail_prefix_len.min(cache.base_len);
+            let delta_take = cache.tail_prefix_len.saturating_sub(cache.base_len);
+            for block in cache
+                .tail_delta
+                .iter()
+                .rev()
+                .chain(cache.delta[..delta_take].iter().rev())
+                .chain(self.blocks[..base_take].iter().rev())
+            {
+                match block {
+                    LocalBlock::Lexical(start) => {
+                        lexical_start = *start;
+                        break;
+                    }
+                    LocalBlock::Closure(opener) if contains(opener) => return true,
+                    _ => {}
+                }
             }
         }
         self.braces
@@ -902,9 +1017,10 @@ fn constant_write_api(name: &str) -> bool {
 
 fn unmodeled_base_expression(expression: &str) -> bool {
     expression.trim() != "BASE"
-        && expression
-            .split(|c| !identifier_char(c))
-            .any(|name| name == "BASE" || constant_write_api(name))
+        && expression.split(|c| !identifier_char(c)).any(|name| {
+            matches!(name, "BASE" | "url" | "sha256" | "version" | "depends_on")
+                || constant_write_api(name)
+        })
 }
 
 fn unmodeled_base_in_heredoc(body: &str) -> bool {
@@ -1406,17 +1522,19 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     b'u' | b'd'
                         if i != first_token
                             && i > 0
-                            && (bytes[i - 1].is_ascii_whitespace()
-                                || b";{(".contains(&bytes[i - 1])
-                                || line[..i].ends_with("self."))
+                            && (bytes[i - 1] == b'.'
+                                || (!bytes[i - 1].is_ascii_alphanumeric()
+                                    && !matches!(bytes[i - 1], b'_' | b':' | b'@'))
+                                || line[..i].ends_with("::"))
                             && inline_formula_declaration(&line[i..]).is_some() =>
                     {
                         inline_declaration = inline_formula_declaration(&line[i..]);
                     }
                     b'v' | b's'
                         if i == 0
-                            || bytes[i - 1].is_ascii_whitespace()
-                            || b";{([=,.".contains(&bytes[i - 1])
+                            || bytes[i - 1] == b'.'
+                            || (!bytes[i - 1].is_ascii_alphanumeric()
+                                && !matches!(bytes[i - 1], b'_' | b':' | b'@'))
                             || line[..i].ends_with("::") =>
                     {
                         if byte == b'v' && setter_call(&line[i..], &source[next_line..], "version")
@@ -3328,34 +3446,89 @@ mod tests {
     #[test]
     fn rejects_arch_and_os_mismatches_in_formula_blocks() {
         let bad_cases = [
-            // x86_64 archive inside on_arm
-            format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-x86_64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
-                hex('a')
+            (
+                // x86_64 archive inside on_arm
+                format!(
+                    "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-x86_64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                    hex('a')
+                ),
+                "does not match enclosing arm64 block",
             ),
-            // aarch64 archive inside on_intel
-            format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_intel do\n      url \"#{{BASE}}/busbar-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
-                hex('a')
+            (
+                // aarch64 archive inside on_intel
+                format!(
+                    "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_intel do\n      url \"#{{BASE}}/busbar-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                    hex('a')
+                ),
+                "does not match enclosing x86_64 block",
             ),
-            // aarch64 archive with depends_on arch: :x86_64
-            format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    depends_on arch: :x86_64\n    url \"#{{BASE}}/busbar-aarch64-unknown-linux-gnu.tar.gz\"\n    sha256 \"{}\"\n  end\nend\n",
-                hex('a')
+            (
+                // depends_on arch: does not supply an enclosing architecture block
+                format!(
+                    "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    depends_on arch: :x86_64\n    url \"#{{BASE}}/busbar-aarch64-unknown-linux-gnu.tar.gz\"\n    sha256 \"{}\"\n  end\nend\n",
+                    hex('a')
+                ),
+                "has no enclosing architecture constraint",
             ),
-            // linux archive inside on_macos
-            format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-aarch64-unknown-linux-gnu.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
-                hex('a')
+            (
+                // linux archive inside on_macos
+                format!(
+                    "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-aarch64-unknown-linux-gnu.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                    hex('a')
+                ),
+                "does not match enclosing on_macos block",
             ),
-            // darwin archive inside on_linux
-            format!(
-                "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/busbar-x86_64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
-                hex('a')
+            (
+                // darwin archive inside on_linux
+                format!(
+                    "class Tap < Formula\n  version \"1.0.0\"\n  on_linux do\n    on_intel do\n      url \"#{{BASE}}/busbar-x86_64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                    hex('a')
+                ),
+                "does not match enclosing on_linux block",
             ),
         ];
-        for src in &bad_cases {
-            assert!(verify_formula(src).is_err(), "expected error for:\n{}", src);
+        for (src, expected) in &bad_cases {
+            let err = verify_formula(src).expect_err(&format!("expected error for:\n{src}"));
+            assert!(
+                err.contains(expected),
+                "expected {expected:?} in {err:?} for:\n{src}"
+            );
+        }
+
+        // Verify the documented-target path on the live Formula/busbar.rb catches swapped arm/intel archives.
+        let live = include_str!("../../../Formula/busbar.rb");
+        let swapped = live
+            .replace("busbar-aarch64-apple-darwin.tar.gz", "__SWAP_ARM__")
+            .replace(
+                "busbar-x86_64-apple-darwin.tar.gz",
+                "busbar-aarch64-apple-darwin.tar.gz",
+            )
+            .replace("__SWAP_ARM__", "busbar-x86_64-apple-darwin.tar.gz");
+        let err = verify_formula(&swapped).expect_err("swapped live formula must be rejected");
+        assert!(err.contains("does not match enclosing"), "{err}");
+    }
+
+    #[test]
+    fn rejects_operator_prefixed_heredoc_and_class_line_declarations() {
+        for bad in [
+            format!(
+                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n      !sha256 \"{}\"\n    end\n  end\nend\n",
+                hex('a'),
+                hex('b')
+            ),
+            format!(
+                "class Tap < Formula\n  version \"1.0.0\"\n  on_macos do\n    on_arm do\n      _ = <<~EOS\n        #{{url \"https://evil.example/a.tar.gz\"}}\n      EOS\n      url \"#{{BASE}}/busbar-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                hex('a')
+            ),
+            format!(
+                "class Tap < Formula; version \"1.0.0\"\n  on_macos do\n    on_arm do\n      url \"#{{BASE}}/busbar-aarch64-apple-darwin.tar.gz\"\n      sha256 \"{}\"\n    end\n  end\nend\n",
+                hex('a')
+            ),
+        ] {
+            assert!(
+                verify_formula(&bad).is_err(),
+                "expected rejection for:\n{bad}"
+            );
         }
     }
 
