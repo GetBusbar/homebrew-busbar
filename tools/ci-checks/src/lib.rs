@@ -6002,7 +6002,9 @@ mod tests {
         )
         .unwrap();
 
-        let admin_src = include_str!("../../../Formula/busbar-admin.rb").replacen(
+        let admin_orig = include_str!("../../../Formula/busbar-admin.rb");
+        let admin_assets = verify_formula(admin_orig).unwrap();
+        let admin_src = admin_orig.replacen(
             "https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{version}",
             "https://getbusbar.com/download/busbar/v#{version}",
             1,
@@ -6013,7 +6015,7 @@ mod tests {
         for (sha, asset) in admin_src
             .lines()
             .filter_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
-            .zip(verify_formula(&admin_src).unwrap())
+            .zip(admin_assets)
         {
             admin_sums.push_str(&format!("{sha}  {asset}\n"));
         }
