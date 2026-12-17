@@ -71,10 +71,8 @@ fn set_shas_reports_exact_exit_codes_and_output() {
 
     assert_eq!(usage.status.code(), Some(2));
     assert_eq!(missing_value.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&missing_value.stderr)
-            .contains("--check-version expects one argument")
-    );
+    assert!(String::from_utf8_lossy(&missing_value.stderr)
+        .contains("--check-version expects one argument"));
     assert!(usage.stdout.is_empty());
     assert_eq!(
         usage.stderr,
@@ -106,8 +104,17 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
     );
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let before = fs::read(dir.join("before.rb")).unwrap();
-        let after = fs::read(dir.join("after.rb")).unwrap();
+        let normalize_retired_admin_repo = |raw: Vec<u8>| -> Vec<u8> {
+            String::from_utf8(raw)
+                .unwrap()
+                .replace(
+                    "https://github.com/GetBusbar/busbar-admin/",
+                    "https://github.com/GetBusbar/busbar-cli-admin/",
+                )
+                .into_bytes()
+        };
+        let before = normalize_retired_admin_repo(fs::read(dir.join("before.rb")).unwrap());
+        let after = normalize_retired_admin_repo(fs::read(dir.join("after.rb")).unwrap());
         let inputs = fs::read_to_string(dir.join("inputs.txt")).unwrap();
         let mut lines = inputs.lines().map(|l| l.trim().to_string());
         let version = lines.next().unwrap();
@@ -247,22 +254,38 @@ fn gateway_bump_and_verification_require_the_manifest_release_tag() {
     ));
     assert_eq!(
         run(&[
-            path, "--version", "1.5.6", "--checksums", "old.sums",
-            "--release-tag", "v1.5.4",
+            path,
+            "--version",
+            "1.5.6",
+            "--checksums",
+            "old.sums",
+            "--release-tag",
+            "v1.5.4",
         ]),
         mismatch
     );
     assert_eq!(fs::read(work.join(path)).unwrap().as_slice(), before);
 
     run(&[
-        path, "--version", "1.5.6", "--checksums", "new.sums",
-        "--release-tag", "v1.5.6",
+        path,
+        "--version",
+        "1.5.6",
+        "--checksums",
+        "new.sums",
+        "--release-tag",
+        "v1.5.6",
     ])
     .unwrap();
     let after = fs::read_to_string(work.join(path)).unwrap();
     assert_eq!(formula_version(&after).unwrap(), Some("1.5.6"));
     for mode in [None, Some("--check-shas")] {
-        let mut flags = vec![path, "--expected-version", "1.5.6", "--checksums", "new.sums"];
+        let mut flags = vec![
+            path,
+            "--expected-version",
+            "1.5.6",
+            "--checksums",
+            "new.sums",
+        ];
         flags.extend(mode);
         assert!(matches!(
             run(&flags),
@@ -292,9 +315,7 @@ fn formula_check_script_propagates_release_checksum_failures() {
     check
         .arg(repo.join("scripts/ci/check_formulae.sh"))
         .current_dir(work);
-    let binary_dir = Path::new(env!("CARGO_BIN_EXE_set-shas"))
-        .parent()
-        .unwrap();
+    let binary_dir = Path::new(env!("CARGO_BIN_EXE_set-shas")).parent().unwrap();
     let inherited_path = env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(binary_dir.to_path_buf()).chain(env::split_paths(&inherited_path));
     check.env("PATH", env::join_paths(paths).unwrap());

@@ -3987,7 +3987,7 @@ mod tests {
         .unwrap_err();
         match err {
             Failure::Error(msg) => assert!(
-                msg.contains("symlink") || msg.contains("outside"),
+                msg.contains("symlink") || msg.contains("symbolic link") || msg.contains("outside"),
                 "expected confinement error for symlinked manifest, got: {msg}"
             ),
             other => panic!("expected Failure::Error, got {other:?}"),
@@ -5658,11 +5658,13 @@ mod tests {
             .unwrap_err()
             .contains("unexpected end without matching block"));
 
-        let admin_src = include_str!("../tests/golden/3673c1f/after.rb").replacen(
-            "depends_on arch: :x86_64",
-            "depends_on arch: :x86_64;",
-            1,
-        );
+        let admin_src = include_str!("../tests/golden/3673c1f/after.rb")
+            .replacen(
+                "https://github.com/GetBusbar/busbar-admin/",
+                "https://github.com/GetBusbar/busbar-cli-admin/",
+                1,
+            )
+            .replacen("depends_on arch: :x86_64", "depends_on arch: :x86_64;", 1);
         verify_formula(&admin_src).unwrap();
         let admin_path = dir.0.join("busbar-admin.rb");
         fs::write(&admin_path, &admin_src).unwrap();

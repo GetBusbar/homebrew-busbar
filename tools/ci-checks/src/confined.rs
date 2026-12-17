@@ -86,7 +86,14 @@ fn open_at(directory: &File, name: &CStr, flags: c_int) -> io::Result<File> {
 fn rename_at(directory: &File, from: &CStr, to: &CStr) -> io::Result<()> {
     // SAFETY: `directory` is an open directory descriptor and `from` / `to`
     // are valid NUL-terminated single-component C strings for the call duration.
-    let rc = unsafe { renameat(directory.as_raw_fd(), from.as_ptr(), directory.as_raw_fd(), to.as_ptr()) };
+    let rc = unsafe {
+        renameat(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+        )
+    };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -131,8 +138,7 @@ impl Confined {
     }
 
     fn open_regular(&self, name: &CStr, flags: c_int) -> Result<File> {
-        let file = open_at(&self.parent, name, flags | O_NONBLOCK)
-            .map_err(|e| self.error(e))?;
+        let file = open_at(&self.parent, name, flags | O_NONBLOCK).map_err(|e| self.error(e))?;
         // File::metadata uses fstat on the open descriptor.
         if !file.metadata().map_err(|e| self.error(e))?.is_file() {
             return Err(format!("{}: not a regular file", self.path.display()));
@@ -159,7 +165,10 @@ impl Confined {
             .read_to_end(&mut bytes)
             .map_err(|e| self.error(e))?;
         if bytes.len() as u64 > limit {
-            return Err(format!("{}: input exceeds {limit} bytes", self.path.display()));
+            return Err(format!(
+                "{}: input exceeds {limit} bytes",
+                self.path.display()
+            ));
         }
         Ok(bytes)
     }
@@ -185,7 +194,8 @@ impl Confined {
             ));
             notify.send(()).unwrap();
         }
-        lock.lock().map_err(|e| format!("{}: cannot lock formula: {e}", self.path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("{}: cannot lock formula: {e}", self.path.display()))?;
         Ok(lock)
     }
 
@@ -194,7 +204,10 @@ impl Confined {
         let target = input.metadata().map_err(|e| self.error(e))?;
         let lock = lock.metadata().map_err(|e| self.error(e))?;
         if (target.dev(), target.ino()) == (lock.dev(), lock.ino()) {
-            return Err(format!("{}: cannot update the directory lock file", self.path.display()));
+            return Err(format!(
+                "{}: cannot update the directory lock file",
+                self.path.display()
+            ));
         }
         Ok(input)
     }
@@ -205,9 +218,8 @@ impl Confined {
             directory: self.parent.try_clone().map_err(|e| self.error(e))?,
             path: self.path.parent().expect("file has a parent").to_owned(),
         };
-        let target = root.confine_for_update(Path::new(std::ffi::OsStr::from_bytes(
-            self.name.to_bytes(),
-        )))?;
+        let target =
+            root.confine_for_update(Path::new(std::ffi::OsStr::from_bytes(self.name.to_bytes())))?;
         let lock = target.lock()?;
         let input = target.open_for_update(&lock)?;
         let original = target.read_bytes(&input, MAX_FORMULA_BYTES)?;
@@ -249,7 +261,8 @@ impl Confined {
         let result = (|| {
             out.write_all(contents).map_err(io)?;
             out.flush().map_err(io)?;
-            out.set_permissions(Permissions::from_mode(mode)).map_err(io)?;
+            out.set_permissions(Permissions::from_mode(mode))
+                .map_err(io)?;
             out.sync_all().map_err(io)?;
             // Check for edits after staging. The directory lock serializes cooperating writers.
             let conflict = |detail: &str| {
@@ -345,9 +358,12 @@ impl Root {
         if !path.is_absolute() {
             return Ok(path);
         }
-        let root = self.directory
-            .metadata()
-            .map_err(|e| format!("cannot inspect working directory {}: {e}", self.path.display()))?;
+        let root = self.directory.metadata().map_err(|e| {
+            format!(
+                "cannot inspect working directory {}: {e}",
+                self.path.display()
+            )
+        })?;
         // Find the first prefix that names the retained directory, including
         // platform aliases such as /var on macOS. Walk the suffix with openat.
         let ancestors: Vec<_> = path.ancestors().skip(1).collect();
@@ -382,11 +398,15 @@ impl Root {
             return Err(format!("{}: expected a regular file path", path.display()));
         }
         if path.components().any(|c| c == Component::ParentDir) {
-            return Err(format!("{}: path must not contain '..' components", path.display()));
+            return Err(format!(
+                "{}: path must not contain '..' components",
+                path.display()
+            ));
         }
 
         let relative = self.relative(path)?;
-        let name = relative.file_name()
+        let name = relative
+            .file_name()
             .ok_or_else(|| format!("{}: expected a regular file path", path.display()))?;
         let name = component_name(name).map_err(io)?;
         let mut parent = self.directory.try_clone().map_err(io)?;
