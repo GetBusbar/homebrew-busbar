@@ -150,10 +150,12 @@ sed 's@https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{versio
 reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
-sed 's@/GetBusbar/busbar/releases/@/GetBusbar/busbar-cli-admin/releases/@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+sed 's@^[[:space:]]*BASE = .*@  BASE = "https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{version}".freeze@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+! cmp -s Formula/busbar.rb "$tmp/Formula/busbar.rb" || { echo "FAIL: wrong-repo fixture did not modify Formula/busbar.rb" >&2; exit 1; }
 reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
 cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
-sed 's@/GetBusbar/busbar-cli-admin/releases/@/GetBusbar/busbar/releases/@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+sed 's@^[[:space:]]*BASE = .*@  BASE = "https://github.com/GetBusbar/busbar/releases/download/v#{version}".freeze@' Formula/busbar-admin.rb > "$tmp/Formula/busbar-admin.rb"
+! cmp -s Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb" || { echo "FAIL: wrong-repo fixture did not modify Formula/busbar-admin.rb" >&2; exit 1; }
 reject 'Formula/busbar-admin.rb: BASE must be one https://github.com/GetBusbar/busbar-cli-admin/releases/'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
@@ -307,7 +309,7 @@ sed 's@github.com/GetBusbar/busbar/archive/@github.com/example/busbar/archive/@'
   core-submission/busbar.rb > "$tmp/core-submission/busbar.rb"
 reject 'expected the approved GetBusbar/busbar stable source archive URL'
 ruby -e '
-  source = File.read(ARGV.fetch(0))
+  source = File.read(ARGV.fetch(0), encoding: "UTF-8")
   updated = source.sub(/^  sha256 "([0-9a-f]{64})"[ \t]*(\r?)$/) { %{  sha256 "#{$1.upcase}"#{$2}} }
   abort "FAIL: uppercase checksum fixture did not modify #{ARGV.fetch(0)}" if updated == source
   print updated
@@ -316,7 +318,7 @@ reject 'expected one class-level stable url followed by a literal sha256'
 
 source_archive_version() {
   ruby -rripper -e '
-    tree = Ripper.sexp(File.read(ARGV.fetch(0)))
+    tree = Ripper.sexp(File.read(ARGV.fetch(0), encoding: "UTF-8"))
     formula = tree[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
     url = formula.dig(3, 1).find { |node| node[0] == :command && node.dig(1, 1) == "url" }
     args = url&.dig(2, 1)
@@ -344,7 +346,7 @@ fi
 source_version_fixture() {
   ruby -rripper -e '
     path, version = ARGV
-    source = File.read(path)
+    source = File.read(path, encoding: "UTF-8")
     formula = Ripper.sexp(source)[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
     commands = formula.dig(3, 1).select { |node| node[0] == :command }
     versions = commands.select { |node| node.dig(1, 1) == "version" }.map { |node| node.dig(1, 2, 0) }
@@ -536,7 +538,7 @@ awk '
 ' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 reject 'possible exit in formula scope'
 live_version=$(ruby -rripper -e '
-  tree = Ripper.sexp(File.read(ARGV.fetch(0)))
+  tree = Ripper.sexp(File.read(ARGV.fetch(0), encoding: "UTF-8"))
   formula = tree[1].find { |node| node[0] == :class && node.dig(2, 1, 1) == "Formula" }
   cmd = formula.dig(3, 1).find { |node| node[0] == :command && node.dig(1, 1) == "version" }
   val = cmd&.dig(2, 1, 0, 1, 1, 1)
@@ -625,5 +627,8 @@ if (cd "$tmp" && PATH="$tmp/bin:$PATH" sh "$repo/scripts/ci/check_formulae.sh") 
   echo 'FAIL: fixture must reject a grep operational error' >&2
   exit 1
 fi
+
+# Both check_formulae.sh and check_formula_bindings.rb must pass on UTF-8 formulae under LC_ALL=C.
+(cd "$tmp" && env LC_ALL=C LANG=C sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
 
 echo "check_formulae self-test OK"

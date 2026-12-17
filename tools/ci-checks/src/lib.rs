@@ -490,6 +490,7 @@ struct CodeLine<'a> {
     brace_depth: usize,
     events: Vec<BlockEvent>,
     inline_declaration: Option<&'static str>,
+    heredoc_declaration: Option<&'static str>,
     unsupported_dependency: bool,
     escaped_dependency: bool,
     base_assignment: Option<&'a str>,
@@ -1022,14 +1023,34 @@ fn unmodeled_base_expression(expression: &str) -> bool {
             .any(|name| name == "BASE" || constant_write_api(name))
 }
 
-fn unmodeled_heredoc_expression(expression: &str) -> bool {
-    unmodeled_base_expression(expression)
-        || expression
-            .split(|c| !identifier_char(c))
-            .any(|name| matches!(name, "url" | "sha256" | "version" | "depends_on"))
+fn heredoc_declaration_in_expression(expression: &str) -> Option<&'static str> {
+    let bytes = expression.as_bytes();
+    for (i, _) in expression.char_indices() {
+        let boundary = i == 0
+            || bytes[i - 1] == b'.'
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[i - 1], b'_' | b':' | b'@'))
+            || expression[..i].ends_with("::");
+        if !boundary {
+            continue;
+        }
+        let rest = &expression[i..];
+        if let Some(decl) = inline_formula_declaration(rest) {
+            return Some(decl);
+        }
+        if setter_call(rest, "", "version") {
+            return Some("version");
+        }
+        if setter_call(rest, "", "sha256") {
+            return Some("sha256");
+        }
+    }
+    None
 }
 
-fn unmodeled_base_in_heredoc(body: &str) -> bool {
+fn unmodeled_base_in_heredoc(body: &str) -> (bool, Option<&'static str>) {
+    let mut base_use = false;
+    let mut decl: Option<&'static str> = None;
     for (offset, _) in body.match_indices("#{") {
         let backslashes = body.as_bytes()[..offset]
             .iter()
@@ -1042,15 +1063,23 @@ fn unmodeled_base_in_heredoc(body: &str) -> bool {
         let tail = &body[offset + 2..];
         match tail.find(['{', '}', '\'', '"', '`', '#']) {
             Some(end) if tail.as_bytes()[end] == b'}' => {
-                if unmodeled_heredoc_expression(&tail[..end]) {
-                    return true;
+                let expr = &tail[..end];
+                base_use |= unmodeled_base_expression(expr);
+                if decl.is_none() {
+                    decl = heredoc_declaration_in_expression(expr);
                 }
             }
             // A nested or quoted expression can contain its own closing braces.
-            _ => return unmodeled_heredoc_expression(tail),
+            _ => {
+                base_use |= unmodeled_base_expression(tail);
+                if decl.is_none() {
+                    decl = heredoc_declaration_in_expression(tail);
+                }
+                break;
+            }
         }
     }
-    false
+    (base_use, decl)
 }
 
 fn base_assignment_value(code: &str) -> Option<&str> {
@@ -1151,8 +1180,12 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
             if candidate == heredoc.tag {
                 if heredoc.interpolated {
                     if let Some(opener) = result.last_mut() {
-                        opener.other_base_use |=
+                        let (base_use, decl) =
                             unmodeled_base_in_heredoc(&source[body_start..start]);
+                        opener.other_base_use |= base_use;
+                        if opener.heredoc_declaration.is_none() {
+                            opener.heredoc_declaration = decl;
+                        }
                     }
                 }
                 heredoc_start = None;
@@ -1670,6 +1703,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 brace_depth: line_brace_depth,
                 events,
                 inline_declaration,
+                heredoc_declaration: None,
                 unsupported_dependency: dependency
                     && (dependency_splat
                         || paren_depth > line_paren_depth
@@ -2150,14 +2184,22 @@ fn live_tap_identity(
 }
 
 fn check_ruby_syntax(bytes: &[u8]) -> Result<()> {
+    check_ruby_syntax_with_env(bytes, &[])
+}
+
+fn check_ruby_syntax_with_env(bytes: &[u8], extra_env: &[(&str, &str)]) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("ruby")
-        .args(["-c", "-"])
+    let mut cmd = Command::new("ruby");
+    cmd.args(["-Ku", "-c", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to invoke ruby -c: {e}"))?;
     let stdin = child.stdin.take();
@@ -2277,6 +2319,7 @@ fn extract_slots(
         events,
         version_call,
         inline_declaration,
+        heredoc_declaration,
         unsupported_dependency,
         escaped_dependency,
         base_assignment,
@@ -2327,6 +2370,11 @@ fn extract_slots(
         if let Some(name) = inline_declaration {
             return Err(format!(
                 "{name} declaration must be on its own line inside a modeled platform block"
+            ));
+        }
+        if let Some(name) = heredoc_declaration {
+            return Err(format!(
+                "heredoc interpolation may not contain a {name} declaration"
             ));
         }
         if let Some(parsed) = (sha_call || (pending_url.is_some() && code == "sha256"))
@@ -4208,10 +4256,29 @@ mod tests {
         let file = link.to_str().unwrap();
         let p1 = pair(MAC_ARM, 'c');
         let p2 = pair(LINUX_INTEL, 'd');
-        assert!(matches!(
-            run_in(&inside.0, &args(&[file, &p1, &p2])),
-            Err(Failure::Error(_))
-        ));
+        let err = run_in(
+            &inside.0,
+            &args(&[
+                file,
+                "--expected-version",
+                "1.0.0",
+                "--release-tag",
+                "v1.0.0",
+                &p1,
+                &p2,
+            ]),
+        )
+        .unwrap_err();
+        match err {
+            Failure::Error(msg) => assert!(
+                msg.contains("symlink")
+                    || msg.contains("symbolic link")
+                    || msg.contains("Too many levels")
+                    || msg.contains("ELOOP"),
+                "expected confinement error for symlinked formula, got: {msg}"
+            ),
+            other => panic!("expected Failure::Error, got {other:?}"),
+        }
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             formula("1.0.0", &two('a', 'b'))
@@ -6003,7 +6070,20 @@ mod tests {
             .unwrap_err()
             .contains("unclosed Ruby bracket"));
 
-        let wrong_busbar_repo = busbar_src.replacen("GetBusbar/busbar", "evil/busbar", 1);
+        let mut wrong_busbar_lines: Vec<String> = busbar_src.lines().map(str::to_string).collect();
+        let mut busbar_replaced = false;
+        for line in &mut wrong_busbar_lines {
+            if line.trim_start().starts_with("BASE =") {
+                *line =
+                    r#"  BASE = "https://github.com/evil/busbar/releases/download/v#{version}".freeze"#
+                        .to_string();
+                busbar_replaced = true;
+                break;
+            }
+        }
+        assert!(busbar_replaced, "expected BASE line in Formula/busbar.rb");
+        let wrong_busbar_repo = format!("{}\n", wrong_busbar_lines.join("\n"));
+        assert_ne!(wrong_busbar_repo, busbar_src);
         fs::write(dir.0.join("Formula/busbar.rb"), &wrong_busbar_repo).unwrap();
         let busbar_ver = formula_version(busbar_src).unwrap().unwrap();
         let mut busbar_sums = String::new();
@@ -6032,8 +6112,22 @@ mod tests {
         );
 
         let admin_src = include_str!("../../../Formula/busbar-admin.rb");
-        let wrong_admin_repo =
-            admin_src.replacen("GetBusbar/busbar-cli-admin", "GetBusbar/busbar-admin", 1);
+        let mut wrong_admin_lines: Vec<String> = admin_src.lines().map(str::to_string).collect();
+        let mut admin_replaced = false;
+        for line in &mut wrong_admin_lines {
+            if line.trim_start().starts_with("BASE =") {
+                *line = r#"  BASE = "https://github.com/GetBusbar/busbar-admin/releases/download/v#{version}".freeze"#
+                    .to_string();
+                admin_replaced = true;
+                break;
+            }
+        }
+        assert!(
+            admin_replaced,
+            "expected BASE line in Formula/busbar-admin.rb"
+        );
+        let wrong_admin_repo = format!("{}\n", wrong_admin_lines.join("\n"));
+        assert_ne!(wrong_admin_repo, admin_src);
         fs::write(dir.0.join("Formula/busbar-admin.rb"), &wrong_admin_repo).unwrap();
         let admin_ver = formula_version(admin_src).unwrap().unwrap();
         let mut admin_sums = String::new();
@@ -6226,5 +6320,134 @@ mod tests {
             err.contains("utf-8") || err.contains("UTF-8"),
             "expected UTF-8 decode error instead of unclosed block error, got: {err}"
         );
+    }
+
+    #[test]
+    fn check_ruby_syntax_accepts_non_ascii_formula_in_c_locale() {
+        let busbar_src = include_bytes!("../../../Formula/busbar.rb");
+        check_ruby_syntax_with_env(busbar_src, &[("LC_ALL", "C"), ("LANG", "C")]).unwrap();
+    }
+
+    #[test]
+    fn heredoc_interpolation_allows_bare_reads_and_rejects_setters() {
+        let mut caveats_formula = include_str!("../../../Formula/busbar.rb")
+            .strip_suffix("end\n")
+            .expect("ends with end")
+            .to_string();
+        caveats_formula.push_str(
+            "  def caveats\n    <<~EOS\n      busbar #{version} is installed.\n    EOS\n  end\nend\n",
+        );
+        verify_formula(&caveats_formula).expect("bare #{version} read in heredoc must pass");
+
+        let mut setter_formula = include_str!("../../../Formula/busbar.rb")
+            .strip_suffix("end\n")
+            .expect("ends with end")
+            .to_string();
+        setter_formula.push_str(
+            "  def caveats\n    <<~EOS\n      #{version \"1.2.3\"}\n    EOS\n  end\nend\n",
+        );
+        let err = verify_formula(&setter_formula).unwrap_err();
+        assert!(
+            err.contains("heredoc interpolation"),
+            "expected heredoc declaration error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn non_regular_formula_and_manifest_are_rejected_without_blocking() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = Dir::new("non-regular-cli");
+        let ok = dir.write(&formula("1.0.0", &two('a', 'b')));
+        fs::create_dir(dir.0.join("dir.rb")).unwrap();
+        let p1 = pair(MAC_ARM, 'c');
+        let p2 = pair(LINUX_INTEL, 'd');
+
+        let err = run_in(
+            &dir.0,
+            &args(&[
+                "dir.rb",
+                "--expected-version",
+                "1.0.0",
+                "--release-tag",
+                "v1.0.0",
+                &p1,
+                &p2,
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("not a regular file")),
+            "expected directory formula rejection, got: {err:?}"
+        );
+
+        let err = run_in(
+            &dir.0,
+            &args(&[
+                ok.to_str().unwrap(),
+                "--expected-version",
+                "1.0.0",
+                "--release-tag",
+                "v1.0.0",
+                "--checksums",
+                "dir.rb",
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("not a regular file")),
+            "expected directory manifest rejection, got: {err:?}"
+        );
+
+        let fifo_formula = dir.0.join("fifo.rb");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo_formula)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_sums = dir.0.join("fifo.sums");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo_sums)
+            .status()
+            .unwrap()
+            .success());
+
+        let (tx, rx) = mpsc::channel();
+        let root = dir.0.clone();
+        let ok_str = ok.to_str().unwrap().to_string();
+        std::thread::spawn(move || {
+            let r1 = run_in(
+                &root,
+                &args(&[
+                    "fifo.rb",
+                    "--expected-version",
+                    "1.0.0",
+                    "--release-tag",
+                    "v1.0.0",
+                    &p1,
+                    &p2,
+                ]),
+            );
+            let r2 = run_in(
+                &root,
+                &args(&[
+                    &ok_str,
+                    "--expected-version",
+                    "1.0.0",
+                    "--release-tag",
+                    "v1.0.0",
+                    "--checksums",
+                    "fifo.sums",
+                ]),
+            );
+            let _ = tx.send((r1, r2));
+        });
+        let (r1, r2) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO open must not block");
+        assert!(matches!(r1, Err(Failure::Error(ref msg)) if msg.contains("not a regular file")));
+        assert!(matches!(r2, Err(Failure::Error(ref msg)) if msg.contains("not a regular file")));
     }
 }

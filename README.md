@@ -43,14 +43,19 @@ There is no Linux arm64 build of `busbar-admin`.
 
 ## Verifying provenance
 
-For Busbar 1.6.0+ releases, download the release `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and `busbar.pub` signing key from the release page, verify the signed `SHA256SUMS` bundle with `cosign`, and compare Homebrew's cached archive against the matching entry in `SHA256SUMS`:
+For Busbar 1.6.0+ releases, you can verify a release archive with GitHub's build attestation (using GitHub's trust root rather than files on the release page), or download `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and `busbar.pub` from the release page, compare `busbar.pub`'s SHA-256 fingerprint against the key fingerprint published on `getbusbar.com`, verify the signed `SHA256SUMS` bundle with `cosign`, and compare Homebrew's cached archive against the matching entry in `SHA256SUMS`:
 
 ```sh
+# Option 1: GitHub build attestation
 brew fetch GetBusbar/busbar/busbar
-cosign verify-blob --key busbar.pub --bundle SHA256SUMS.sigstore.json SHA256SUMS
-archive="$(brew --cache GetBusbar/busbar/busbar)"
-actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
-grep -F "$actual" SHA256SUMS
+gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar/busbar
+
+# Option 2: cosign verification (after confirming busbar.pub's SHA-256 fingerprint on getbusbar.com)
+brew fetch GetBusbar/busbar/busbar &&
+cosign verify-blob --key busbar.pub --bundle SHA256SUMS.sigstore.json SHA256SUMS &&
+archive="$(brew --cache GetBusbar/busbar/busbar)" &&
+actual="$(shasum -a 256 "$archive" | awk '{print $1}')" &&
+[ "${#actual}" -eq 64 ] && grep -E "^$actual " SHA256SUMS
 ```
 
 For the 1.5.5 release currently pinned in the tap, you can verify its GitHub build attestation:
