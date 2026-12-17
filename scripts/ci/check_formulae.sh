@@ -57,12 +57,13 @@ EOF
   case "$f" in
     Formula/busbar.rb)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar/v#\{version\})"(\.freeze)?$')
+      [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} or https://getbusbar.com/download/busbar/v#{version} line"
       ;;
     *)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
+      [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} line"
       ;;
   esac
-  [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} line"
   valid_urls=$(count_formula_lines '^[[:space:]]*url "#{BASE}/[^"]*"$')
   [ "$valid_urls" -eq "$urls" ] || err "$f: url not under #{BASE}"
   hard=$(count_formula_lines '^[[:space:]]*url .*[0-9]+\.[0-9]+\.[0-9]+')

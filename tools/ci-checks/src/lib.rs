@@ -759,11 +759,22 @@ impl BlockParameters {
 }
 
 #[derive(Default)]
+struct LineBlockCache {
+    initialized: bool,
+    line_start: usize,
+    done_seps: usize,
+    done_kws: usize,
+    cursor: usize,
+    blocks: Vec<LocalBlock>,
+}
+
+#[derive(Default)]
 struct LocalScopes<'a> {
     lexical: Vec<BTreeSet<&'a str>>,
     parameters: BTreeMap<usize, BTreeSet<&'a str>>,
     braces: Vec<usize>,
     blocks: Vec<LocalBlock>,
+    line_cache: std::cell::RefCell<LineBlockCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -796,24 +807,70 @@ impl LocalScopes<'_> {
             return false;
         }
         // The operator can share a line with a do or end whose events have
-        // yet to be applied to the persistent scopes.
-        let current_blocks;
-        let blocks = if keywords.is_empty() {
+        // yet to be applied to the persistent scopes. Incrementally fold completed
+        // statements (before each `;`) once per line so long single lines stay O(L).
+        let apply_events = |blocks: &mut Vec<LocalBlock>, events: &mut Vec<BlockEvent>| {
+            for event in events.drain(..) {
+                match event {
+                    BlockEvent::Alternate => {}
+                    BlockEvent::Open(kind) => blocks.push(LocalBlock::new(kind, line_start)),
+                    BlockEvent::Close => {
+                        blocks.pop();
+                    }
+                }
+            }
+        };
+        let mut temp_blocks;
+        let cache_borrow;
+        let blocks: &[LocalBlock] = if keywords.is_empty() {
             &self.blocks
         } else {
-            current_blocks = block_events(prefix, 0, separators, keywords)
-                .into_iter()
-                .fold(self.blocks.clone(), |mut blocks, event| {
-                    match event {
-                        BlockEvent::Alternate => {}
-                        BlockEvent::Open(kind) => blocks.push(LocalBlock::new(kind, line_start)),
-                        BlockEvent::Close => {
-                            blocks.pop();
-                        }
-                    }
-                    blocks
-                });
-            &current_blocks
+            {
+                let mut cache = self.line_cache.borrow_mut();
+                if !cache.initialized || cache.line_start != line_start {
+                    cache.initialized = true;
+                    cache.line_start = line_start;
+                    cache.done_seps = 0;
+                    cache.done_kws = 0;
+                    cache.cursor = 0;
+                    cache.blocks.clear();
+                    cache.blocks.extend_from_slice(&self.blocks);
+                }
+                let mut seg_events = Vec::new();
+                while cache.done_seps < separators.len() {
+                    let seg_end = separators[cache.done_seps];
+                    let kw_end = cache.done_kws
+                        + keywords[cache.done_kws..].partition_point(|&(off, _)| off < seg_end);
+                    seg_events.clear();
+                    block_events_segment(
+                        prefix,
+                        cache.cursor,
+                        seg_end,
+                        &keywords[cache.done_kws..kw_end],
+                        &mut seg_events,
+                    );
+                    apply_events(&mut cache.blocks, &mut seg_events);
+                    cache.cursor = seg_end + 1;
+                    cache.done_seps += 1;
+                    cache.done_kws = kw_end;
+                }
+            }
+            cache_borrow = self.line_cache.borrow();
+            let mut tail_events = Vec::new();
+            block_events_segment(
+                prefix,
+                cache_borrow.cursor,
+                prefix.len(),
+                &keywords[cache_borrow.done_kws..],
+                &mut tail_events,
+            );
+            if tail_events.is_empty() {
+                &cache_borrow.blocks
+            } else {
+                temp_blocks = cache_borrow.blocks.clone();
+                apply_events(&mut temp_blocks, &mut tail_events);
+                &temp_blocks
+            }
         };
         let contains = |opener: &usize| {
             self.parameters
@@ -1558,10 +1615,9 @@ fn formula_text(bytes: &[u8]) -> Result<(&str, &[u8])> {
             let (valid, trailing) = bytes.split_at(error.valid_up_to());
             let source = std::str::from_utf8(valid).expect("validated UTF-8 prefix");
             let complete_lines = source.rsplit_once('\n').map_or("", |(lines, _)| lines);
-            if ruby_lines(complete_lines)?.1 {
-                Ok((source, trailing))
-            } else {
-                Err(error.to_string())
+            match ruby_lines(complete_lines) {
+                Ok((_, true)) => Ok((source, trailing)),
+                _ => Err(error.to_string()),
             }
         }
     }
@@ -1646,6 +1702,68 @@ fn platform_condition(statement: &str) -> Option<BlockFrame> {
     }
 }
 
+fn block_events_segment(
+    line: &str,
+    start: usize,
+    end: usize,
+    keywords: &[(usize, BlockKeyword)],
+    events: &mut Vec<BlockEvent>,
+) {
+    let untrimmed = &line[start..end];
+    let statement = untrimmed.trim();
+    let statement_start = end - untrimmed.trim_start().len();
+    let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
+    let keyword = statement
+        .split(|c| !identifier_char(c))
+        .next()
+        .unwrap_or("");
+    if matches!(keyword, "else" | "elsif" | "rescue" | "ensure") {
+        events.push(BlockEvent::Alternate);
+    }
+    let mut loop_header = matches!(first, "while" | "until" | "for");
+    if loop_header
+        || matches!(
+            first,
+            "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
+        )
+    {
+        events.push(BlockEvent::Open(if is_formula_class(statement) {
+            BlockKind::Formula
+        } else if matches!(first, "class" | "module" | "def") {
+            BlockKind::LexicalScope
+        } else if let Some(frame) = platform_condition(statement) {
+            BlockKind::Platform(frame)
+        } else {
+            BlockKind::Other
+        }));
+    }
+
+    for &(offset, keyword) in keywords {
+        if offset < statement_start {
+            continue;
+        }
+        match keyword {
+            BlockKeyword::Expression {
+                loop_header: expression_loop,
+            } if offset > statement_start => {
+                events.push(BlockEvent::Open(BlockKind::Other));
+                loop_header |= expression_loop;
+            }
+            BlockKeyword::Do if loop_header => loop_header = false,
+            // A declaration such as `def end` uses the keyword as its name.
+            BlockKeyword::Do if line[statement_start..offset].trim_end() != "def" => {
+                let kind = platform_block(statement)
+                    .map_or(BlockKind::Closure(offset), BlockKind::Platform);
+                events.push(BlockEvent::Open(kind));
+            }
+            BlockKeyword::End if line[statement_start..offset].trim_end() != "def" => {
+                events.push(BlockEvent::Close)
+            }
+            _ => {}
+        }
+    }
+}
+
 fn block_events(
     line: &str,
     mut start: usize,
@@ -1653,7 +1771,7 @@ fn block_events(
     keywords: &[(usize, BlockKeyword)],
 ) -> Vec<BlockEvent> {
     let mut events = Vec::new();
-    let mut keywords = keywords.iter().peekable();
+    let mut kw_idx = 0;
     let body_start = start;
     for end in separators
         .iter()
@@ -1661,60 +1779,9 @@ fn block_events(
         .filter(|&end| end >= body_start)
         .chain(std::iter::once(line.len()))
     {
-        let untrimmed = &line[start..end];
-        let statement = untrimmed.trim();
-        let statement_start = end - untrimmed.trim_start().len();
-        let first = statement.split([' ', '\t', '(']).next().unwrap_or("");
-        let keyword = statement
-            .split(|c| !identifier_char(c))
-            .next()
-            .unwrap_or("");
-        if matches!(keyword, "else" | "elsif" | "rescue" | "ensure") {
-            events.push(BlockEvent::Alternate);
-        }
-        let mut loop_header = matches!(first, "while" | "until" | "for");
-        if loop_header
-            || matches!(
-                first,
-                "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
-            )
-        {
-            events.push(BlockEvent::Open(if is_formula_class(statement) {
-                BlockKind::Formula
-            } else if matches!(first, "class" | "module" | "def") {
-                BlockKind::LexicalScope
-            } else if let Some(frame) = platform_condition(statement) {
-                BlockKind::Platform(frame)
-            } else {
-                BlockKind::Other
-            }));
-        }
-
-        // Consume the ordered lexical offsets once as statement boundaries advance.
-        while let Some(&(offset, keyword)) = keywords.next_if(|&&(offset, _)| offset < end) {
-            if offset < statement_start {
-                continue;
-            }
-            match keyword {
-                BlockKeyword::Expression {
-                    loop_header: expression_loop,
-                } if offset > statement_start => {
-                    events.push(BlockEvent::Open(BlockKind::Other));
-                    loop_header |= expression_loop;
-                }
-                BlockKeyword::Do if loop_header => loop_header = false,
-                // A declaration such as `def end` uses the keyword as its name.
-                BlockKeyword::Do if line[statement_start..offset].trim_end() != "def" => {
-                    let kind = platform_block(statement)
-                        .map_or(BlockKind::Closure(offset), BlockKind::Platform);
-                    events.push(BlockEvent::Open(kind));
-                }
-                BlockKeyword::End if line[statement_start..offset].trim_end() != "def" => {
-                    events.push(BlockEvent::Close)
-                }
-                _ => {}
-            }
-        }
+        let kw_end = kw_idx + keywords[kw_idx..].partition_point(|&(offset, _)| offset < end);
+        block_events_segment(line, start, end, &keywords[kw_idx..kw_end], &mut events);
+        kw_idx = kw_end;
         start = end + 1;
     }
     events
@@ -1890,6 +1957,14 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
             })
         })
         .map(|_| repo)
+}
+
+fn approved_release_sources(expected_repos: &[&str]) -> String {
+    if expected_repos == ["GetBusbar/busbar"] {
+        "GetBusbar/busbar or https://getbusbar.com/download/busbar/v#{version}".to_string()
+    } else {
+        expected_repos.join(" or ")
+    }
 }
 
 fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
@@ -2118,7 +2193,7 @@ fn extract_slots(
                     if !parsed_repo.is_some_and(|repo| expected_repos.contains(&repo)) {
                         return Err(format!(
                             "BASE must reference the approved GitHub release repository ({})",
-                            expected_repos.join(" or ")
+                            approved_release_sources(expected_repos)
                         ));
                     }
                 }
@@ -2186,7 +2261,7 @@ fn extract_slots(
                         if !expected_repos.contains(&repo) {
                             return Err(format!(
                                 "archive url '{raw_url}' requires BASE to reference the approved GitHub release repository ({})",
-                                expected_repos.join(" or ")
+                                approved_release_sources(expected_repos)
                             ));
                         }
                     }
@@ -2194,7 +2269,7 @@ fn extract_slots(
                     if !approved_release_url(raw_url, expected_repos) {
                         return Err(format!(
                             "archive url '{raw_url}' must reference the approved GitHub release repository ({})",
-                            expected_repos.join(" or ")
+                            approved_release_sources(expected_repos)
                         ));
                     }
                 } else if !has_versioned_release_path(raw_url) {
@@ -5818,9 +5893,15 @@ mod tests {
             ],
         )
         .unwrap_err();
+        #[cfg(target_os = "macos")]
         assert!(
-            matches!(err_lower, Failure::Error(_)),
-            "unexpected error for lowercase path: {err_lower:?}"
+            matches!(err_lower, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
+            "unexpected error for lowercase path on macOS: {err_lower:?}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            matches!(err_lower, Failure::Error(ref msg) if msg.contains("No such file") || msg.contains("not found") || msg.contains("approved GitHub release repository")),
+            "unexpected error for lowercase path on non-macOS: {err_lower:?}"
         );
 
         let broken_ruby =
@@ -5869,5 +5950,102 @@ mod tests {
             formula.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
         }
         check_ruby_syntax(formula.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn getbusbar_download_base_accepted_for_busbar_and_rejected_for_admin() {
+        let dir = Dir::new("getbusbar-base");
+        fs::create_dir(dir.0.join("Formula")).unwrap();
+        let busbar_src = include_str!("../../../Formula/busbar.rb").replacen(
+            "https://github.com/GetBusbar/busbar/releases/download/v#{version}",
+            "https://getbusbar.com/download/busbar/v#{version}",
+            1,
+        );
+        fs::write(dir.0.join("Formula/busbar.rb"), &busbar_src).unwrap();
+        let busbar_ver = formula_version(&busbar_src).unwrap().unwrap();
+        let mut busbar_sums = String::new();
+        for (sha, asset) in busbar_src
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+            .zip(verify_formula(&busbar_src).unwrap())
+        {
+            busbar_sums.push_str(&format!("{sha}  {asset}\n"));
+        }
+        fs::write(dir.0.join("busbar.sums"), &busbar_sums).unwrap();
+        run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                "--check-shas",
+                "--checksums=busbar.sums",
+                &format!("--expected-version={busbar_ver}"),
+                &format!("--release-tag=v{busbar_ver}"),
+            ],
+        )
+        .unwrap();
+        let bumped_ver = "9.9.9";
+        let mut new_sums = String::new();
+        for (idx, asset) in verify_formula(&busbar_src).unwrap().into_iter().enumerate() {
+            let ch = char::from(b'a' + (idx as u8));
+            let digest: String = std::iter::repeat_n(ch, 64).collect();
+            new_sums.push_str(&format!("{digest}  {asset}\n"));
+        }
+        fs::write(dir.0.join("busbar-new.sums"), &new_sums).unwrap();
+        run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar.rb",
+                &format!("--version={bumped_ver}"),
+                "--checksums=busbar-new.sums",
+                &format!("--release-tag=v{bumped_ver}"),
+            ],
+        )
+        .unwrap();
+
+        let admin_orig = include_str!("../../../Formula/busbar-admin.rb");
+        let admin_assets = verify_formula(admin_orig).unwrap();
+        let admin_src = admin_orig.replacen(
+            "https://github.com/GetBusbar/busbar-cli-admin/releases/download/v#{version}",
+            "https://getbusbar.com/download/busbar/v#{version}",
+            1,
+        );
+        fs::write(dir.0.join("Formula/busbar-admin.rb"), &admin_src).unwrap();
+        let admin_ver = formula_version(&admin_src).unwrap().unwrap();
+        let mut admin_sums = String::new();
+        for (sha, asset) in admin_src
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("sha256 \"")?.strip_suffix('"'))
+            .zip(admin_assets)
+        {
+            admin_sums.push_str(&format!("{sha}  {asset}\n"));
+        }
+        fs::write(dir.0.join("admin.sums"), &admin_sums).unwrap();
+        let err = run_in_os(
+            &dir.0,
+            &[
+                "Formula/busbar-admin.rb",
+                "--check-shas",
+                "--checksums=admin.sums",
+                &format!("--expected-version={admin_ver}"),
+                &format!("--release-tag=v{admin_ver}"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("approved GitHub release repository")),
+            "admin formula must reject getbusbar.com BASE, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_before_end_marker_reports_utf8_error() {
+        let mut bytes = b"class Busbar < Formula\n  desc \"caf".to_vec();
+        bytes.push(0xe9);
+        bytes.extend_from_slice(b"\"\nend\n");
+        let err = formula_text(&bytes).unwrap_err();
+        assert!(
+            err.contains("utf-8") || err.contains("UTF-8"),
+            "expected UTF-8 decode error instead of unclosed block error, got: {err}"
+        );
     }
 }
