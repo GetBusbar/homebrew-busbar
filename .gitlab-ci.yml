@@ -70,10 +70,10 @@ ci-checks-linux:
   script:
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
 
-# The dispatcher runs the portable guard on the Unix class.
+# The dispatcher runs the portable guard on the native class.
 ci-pool-tags:
   stage: check
-  tags: ["nix"]
+  tags: ["native"]
   interruptible: true
   timeout: 3h
   script:
@@ -81,8 +81,8 @@ ci-pool-tags:
       awk '
         /^ci-pool-tags:/ { guard = 1; next }
         /^[^[:space:]#]/ { guard = 0 }
-        guard && /^  tags: \["nix"\]/ { routed = 1 }
-        END { if (!routed) { print "ci-pool-tags must use the Unix runner class"; exit 1 } }
+        guard && /^  tags: \["native"\]/ { routed = 1 }
+        END { if (!routed) { print "ci-pool-tags must use the native runner class"; exit 1 } }
       ' .gitlab-ci.yml
     - sh scripts/ci/check_ci_policy.sh .gitlab-ci.yml
     - sh scripts/ci/test_check_ci_policy.sh
