@@ -158,9 +158,15 @@ end
 
 def verify_archive(asset, os, arch, raw_lite)
   if raw_lite
-    expected = arch == :arm64 ? "busbar-aarch64" : "busbar-x86_64"
-    raise "incorrect Linux Lite binary #{asset}" unless os == :linux && asset == expected
-
+    if os == :macos
+      expected = arch == :arm64 ? "busbar-aarch64-apple-darwin-lite" : "busbar-x86_64-apple-darwin-lite"
+      raise "incorrect macOS Lite binary #{asset}" unless asset == expected
+    elsif os == :linux
+      expected = arch == :arm64 ? "busbar-aarch64" : "busbar-x86_64"
+      raise "incorrect Linux Lite binary #{asset}" unless asset == expected
+    else
+      raise "archive #{asset} does not match enclosing platform #{os}/#{arch}"
+    end
     return
   end
   tokens = asset.downcase.split(/[._-]/)
@@ -348,7 +354,7 @@ def other_base_write?(node, approved_target)
   node.any? { |child| other_base_write?(child, approved_target) }
 end
 
-def verify_base(statements, tree, version_index, release_repo)
+def verify_base(statements, tree, version_index, release_repo, binary)
   assignments = statements.each_index.select do |i|
     node = statements[i]
     node[0] == :assign && node.dig(1, 0) == :var_field && node.dig(1, 1, 0) == :@const &&
@@ -371,14 +377,20 @@ def verify_base(statements, tree, version_index, release_repo)
   end
   parts = string_parts([value])
   prefix, interpolation = parts
-  allowed_prefixes = ["https://github.com/#{release_repo}/releases/download/v"]
-  allowed_prefixes << "https://getbusbar.com/download/busbar/v" if release_repo == "GetBusbar/busbar"
+  allowed_prefixes = if binary == "busbar-migrate"
+                       ["https://getbusbar.com/download/busbar-migrate/v"]
+                     else
+                       prefixes = ["https://github.com/#{release_repo}/releases/download/v"]
+                       prefixes << "https://getbusbar.com/download/busbar/v" if release_repo == "GetBusbar/busbar"
+                       prefixes
+                     end
   unless parts.size == 2 && prefix[0] == :@tstring_content &&
          allowed_prefixes.include?(prefix[1]) &&
          interpolation[0] == :string_embexpr && interpolation[1].size == 1 &&
          interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "version"
-    raise "BASE must reference the approved GitHub release URL"
+    raise "BASE must reference the approved release URL"
   end
+  prefix[1]
 end
 
 def verify_source_archive(statements, tree, version)
@@ -478,9 +490,15 @@ end
 
 def verify_install(statements, binary, raw_lite)
   if raw_lite
-    install = 'bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"'
+    install = <<~RUBY
+      if OS.mac?
+        bin.install (Hardware::CPU.arm? ? "busbar-aarch64-apple-darwin-lite" : "busbar-x86_64-apple-darwin-lite") => "busbar-lite"
+      else
+        bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"
+      end
+    RUBY
     unless without_token_positions(install_body(statements)) == without_token_positions(Ripper.sexp(install)[1])
-      raise "expected architecture-specific busbar-lite install"
+      raise "expected platform-specific busbar-lite install"
     end
 
     return
@@ -707,9 +725,8 @@ begin
     verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
-  raw_lite = binary == "busbar-lite" && statements.any? { |node| dependencies[node.object_id] == [[:linux, nil]] }
-  supported = targets.drop(2) if raw_lite
   version, version_index = verify_version(statements, release_repo, source, source_lines)
+  raw_lite = !release_repo.nil? && binary == "busbar-lite"
   excluded = []
   verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   verify_dependency_coverage(dependencies)
@@ -717,7 +734,7 @@ begin
   if release_repo
     verify_install(statements, binary, raw_lite)
     verify_prebuilt_test(statements, binary)
-    verify_base(statements, tree, version_index, release_repo)
+    verify_base(statements, tree, version_index, release_repo, binary)
     assets = {}
     validated_urls = []
     validated_shas = []
@@ -729,11 +746,18 @@ begin
       raise "unvalidated sha256 declarations outside modeled url/sha256 pairs"
     end
 
-    expected = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
-    expected << "aarch64-unknown-linux-gnu" unless binary == "busbar-admin"
-    stem = binary == "busbar-admin" ? "#{binary}-v#{version}" : binary
-    expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
-    expected = %w[busbar-aarch64 busbar-x86_64] if raw_lite
+    expected = if raw_lite
+                 %w[busbar-aarch64-apple-darwin-lite busbar-x86_64-apple-darwin-lite busbar-aarch64 busbar-x86_64]
+               else
+                 arch_targets = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
+                 arch_targets << "aarch64-unknown-linux-gnu" unless binary == "busbar-admin"
+                 stem = case binary
+                        when "busbar-admin" then "#{binary}-v#{version}"
+                        when "busbar-migrate" then "#{binary}-#{version}"
+                        else binary
+                        end
+                 arch_targets.map { |target| "#{stem}-#{target}.tar.gz" }
+               end
     raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == supported.sort
     puts version
   else

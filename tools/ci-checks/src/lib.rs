@@ -2110,9 +2110,15 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
     if trimmed == "\"https://getbusbar.com/download/busbar/v#{version}\"" {
         return Some("GetBusbar/busbar");
     }
+    if trimmed == "\"https://getbusbar.com/download/busbar-migrate/v#{version}\"" {
+        return Some("GetBusbar/busbar-migrate");
+    }
     let repo = trimmed
         .strip_prefix("\"https://github.com/")
         .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))?;
+    if repo == "GetBusbar/busbar-migrate" {
+        return None;
+    }
     repo.split_once('/')
         .filter(|(owner, name)| {
             [owner, name].iter().all(|part| {
@@ -2128,6 +2134,8 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
 fn approved_release_sources(expected_repos: &[&str]) -> String {
     if expected_repos == ["GetBusbar/busbar"] {
         "GetBusbar/busbar or https://getbusbar.com/download/busbar/v#{version}".to_string()
+    } else if expected_repos == ["GetBusbar/busbar-migrate"] {
+        "https://getbusbar.com/download/busbar-migrate/v#{version}".to_string()
     } else {
         expected_repos.join(" or ")
     }
@@ -2135,15 +2143,20 @@ fn approved_release_sources(expected_repos: &[&str]) -> String {
 
 fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
     expected_repos.iter().any(|repo| {
-        let github_ok = raw_url
-            .strip_prefix("https://github.com/")
-            .and_then(|rest| rest.strip_prefix(repo))
-            .and_then(|rest| rest.strip_prefix("/releases/download/v#{version}/"))
-            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
-        let download_ok = *repo == "GetBusbar/busbar"
+        let github_ok = *repo != "GetBusbar/busbar-migrate"
+            && raw_url
+                .strip_prefix("https://github.com/")
+                .and_then(|rest| rest.strip_prefix(repo))
+                .and_then(|rest| rest.strip_prefix("/releases/download/v#{version}/"))
+                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
+        let download_ok = (*repo == "GetBusbar/busbar"
             && raw_url
                 .strip_prefix("https://getbusbar.com/download/busbar/v#{version}/")
-                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
+                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/')))
+            || (*repo == "GetBusbar/busbar-migrate"
+                && raw_url
+                    .strip_prefix("https://getbusbar.com/download/busbar-migrate/v#{version}/")
+                    .is_some_and(|tail| !tail.is_empty() && !tail.contains('/')));
         github_ok || download_ok
     })
 }
@@ -2163,7 +2176,7 @@ fn live_tap_identity(
             (
                 "Formula/busbar-migrate.rb",
                 "BusbarMigrate",
-                "GetBusbar/busbar",
+                "GetBusbar/busbar-migrate",
             ),
             (
                 "Formula/busbar-admin.rb",
@@ -2193,7 +2206,7 @@ fn live_tap_identity(
     } else if file.eq_ignore_ascii_case("busbar-lite.rb") {
         Some(("BusbarLite", "GetBusbar/busbar"))
     } else if file.eq_ignore_ascii_case("busbar-migrate.rb") {
-        Some(("BusbarMigrate", "GetBusbar/busbar"))
+        Some(("BusbarMigrate", "GetBusbar/busbar-migrate"))
     } else if file.eq_ignore_ascii_case("busbar-admin.rb") {
         Some(("BusbarAdmin", "GetBusbar/busbar-cli-admin"))
     } else {
@@ -2258,6 +2271,7 @@ fn check_ruby_syntax_with_env(bytes: &[u8], extra_env: &[(&str, &str)]) -> Resul
 }
 
 const BUSBAR_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar"];
+const BUSBAR_MIGRATE_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar-migrate"];
 const BUSBAR_ADMIN_LIVE_REPOS: [&str; 1] = ["GetBusbar/busbar-cli-admin"];
 
 fn has_versioned_release_path(url: &str) -> bool {
@@ -2311,10 +2325,12 @@ fn extract_slots(
     let mut requirements = Vec::new();
     let mut documented_targets = None;
     let mut lite = false;
+    let mut migrate = false;
     let required_class = live_identity.map(|(class_name, _)| class_name);
     let required_repo = live_identity.map(|(_, repo)| repo);
     let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
         "GetBusbar/busbar" => &BUSBAR_APPROVED_REPOS[..],
+        "GetBusbar/busbar-migrate" => &BUSBAR_MIGRATE_APPROVED_REPOS[..],
         "GetBusbar/busbar-cli-admin" => &BUSBAR_ADMIN_LIVE_REPOS[..],
         _ => unreachable!(),
     });
@@ -2438,6 +2454,16 @@ fn extract_slots(
                 );
             }
             let asset = asset_from_url(raw_url, target_version)?;
+            if migrate {
+                let (_, tail) = raw_url
+                    .rsplit_once('/')
+                    .ok_or_else(|| format!("url '{raw_url}' has no archive filename"))?;
+                if !tail.starts_with("busbar-migrate-#{version}-") || !tail.ends_with(".tar.gz") {
+                    return Err(format!(
+                        "url '{raw_url}' must reference a versioned busbar-migrate archive (busbar-migrate-#{{version}}-<target>.tar.gz)"
+                    ));
+                }
+            }
             if bind_release_urls || approved_repos.is_some() {
                 if raw_url
                     .strip_prefix("#{BASE}/")
@@ -2524,6 +2550,7 @@ fn extract_slots(
                             seen_formula_class = true;
                         }
                         lite = class_name == Some("BusbarLite");
+                        migrate = class_name == Some("BusbarMigrate");
                         documented_targets = class_name.and_then(|name| match name {
                             "Busbar" | "BusbarLite" | "BusbarMigrate" => Some(&BUSBAR_TARGETS[..]),
                             "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
@@ -2531,9 +2558,8 @@ fn extract_slots(
                         });
                         if required_repo.is_none() {
                             approved_repos = class_name.and_then(|name| match name {
-                                "Busbar" | "BusbarLite" | "BusbarMigrate" => {
-                                    Some(&BUSBAR_APPROVED_REPOS[..])
-                                }
+                                "Busbar" | "BusbarLite" => Some(&BUSBAR_APPROVED_REPOS[..]),
+                                "BusbarMigrate" => Some(&BUSBAR_MIGRATE_APPROVED_REPOS[..]),
                                 "BusbarAdmin" => Some(&BUSBAR_ADMIN_LIVE_REPOS[..]),
                                 _ => None,
                             });
@@ -2585,18 +2611,6 @@ fn extract_slots(
             }
         }
     }
-    // Only the exact pair of raw Linux core binaries has implicit OS names.
-    // The class-level Linux dependency must exclude macOS independently.
-    let raw_lite = lite
-        && seen_assets.len() == 2
-        && seen_assets.contains("busbar-aarch64")
-        && seen_assets.contains("busbar-x86_64")
-        && requirements.iter().any(|&(scope, requirement, _)| {
-            scopes[scope].0 == 0 && requirement.os == Some(TargetOs::Linux)
-        });
-    if raw_lite {
-        documented_targets = Some(&BUSBAR_TARGETS[2..]);
-    }
     let supported = documented_targets.unwrap_or(&explicit_targets);
     for &(scope, requirement, declaration) in &requirements {
         for &(os, arch) in supported {
@@ -2622,13 +2636,28 @@ fn extract_slots(
         let (os, arch) = selected
             .next()
             .ok_or_else(|| format!("archive '{}' has no active documented target", slot.asset))?;
-        if raw_lite {
-            let expected = match arch {
-                TargetArch::Arm64 => "busbar-aarch64",
-                TargetArch::X86_64 => "busbar-x86_64",
+        if lite {
+            let expected = match (os, arch) {
+                (TargetOs::Macos, TargetArch::Arm64) => "busbar-aarch64-apple-darwin-lite",
+                (TargetOs::Macos, TargetArch::X86_64) => "busbar-x86_64-apple-darwin-lite",
+                (TargetOs::Linux, TargetArch::Arm64) => "busbar-aarch64",
+                (TargetOs::Linux, TargetArch::X86_64) => "busbar-x86_64",
             };
-            if os != TargetOs::Linux || slot.asset != expected {
-                return Err(format!("incorrect Linux Lite binary {}", slot.asset));
+            if slot.asset != expected {
+                return Err(format!("incorrect Lite binary {}", slot.asset));
+            }
+        } else if migrate {
+            let ver = target_version
+                .ok_or_else(|| "expected exactly one explicit formula version".to_string())?;
+            let target = match (os, arch) {
+                (TargetOs::Macos, TargetArch::Arm64) => "aarch64-apple-darwin",
+                (TargetOs::Macos, TargetArch::X86_64) => "x86_64-apple-darwin",
+                (TargetOs::Linux, TargetArch::Arm64) => "aarch64-unknown-linux-gnu",
+                (TargetOs::Linux, TargetArch::X86_64) => "x86_64-unknown-linux-gnu",
+            };
+            let expected = format!("busbar-migrate-{ver}-{target}.tar.gz");
+            if slot.asset != expected {
+                return Err(format!("incorrect Migrate archive {}", slot.asset));
             }
         } else {
             verify_block_binding(&slot.asset, Some(os), Some(arch))?;
@@ -6581,5 +6610,154 @@ mod tests {
         );
         check_ruby_syntax(source.as_bytes()).unwrap();
         verify_formula(&source).unwrap();
+    }
+
+    #[test]
+    fn canonical_lite_and_migrate_contracts_fail_closed() {
+        let s1 = "1".repeat(64);
+        let s2 = "2".repeat(64);
+        let s3 = "3".repeat(64);
+        let s4 = "4".repeat(64);
+
+        let canonical_lite = format!(
+            "class BusbarLite < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        assert_eq!(
+            verify_formula(&canonical_lite).unwrap(),
+            vec![
+                "busbar-aarch64-apple-darwin-lite",
+                "busbar-x86_64-apple-darwin-lite",
+                "busbar-aarch64",
+                "busbar-x86_64",
+            ]
+        );
+
+        let linux_only_lite = format!(
+            "class BusbarLite < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar/v#{{version}}\".freeze\n\
+             \x20 depends_on :linux\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        assert!(verify_formula(&linux_only_lite).is_err());
+
+        let legacy_tarball_lite = format!(
+            "class BusbarLite < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-lite-aarch64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-lite-x86_64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-lite-aarch64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-lite-x86_64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        assert!(verify_formula(&legacy_tarball_lite)
+            .unwrap_err()
+            .contains("incorrect Lite binary"));
+
+        let canonical_migrate = format!(
+            "class BusbarMigrate < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar-migrate/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        assert_eq!(
+            verify_formula(&canonical_migrate).unwrap(),
+            vec![
+                "busbar-migrate-1.6.0-aarch64-apple-darwin.tar.gz",
+                "busbar-migrate-1.6.0-x86_64-apple-darwin.tar.gz",
+                "busbar-migrate-1.6.0-aarch64-unknown-linux-gnu.tar.gz",
+                "busbar-migrate-1.6.0-x86_64-unknown-linux-gnu.tar.gz",
+            ]
+        );
+
+        let engine_hosted_migrate = canonical_migrate.replace(
+            "https://getbusbar.com/download/busbar-migrate/v#{version}",
+            "https://getbusbar.com/download/busbar/v#{version}",
+        );
+        assert!(verify_formula(&engine_hosted_migrate).is_err());
+
+        let github_hosted_migrate = canonical_migrate.replace(
+            "https://getbusbar.com/download/busbar-migrate/v#{version}",
+            "https://github.com/GetBusbar/busbar-migrate/releases/download/v#{version}",
+        );
+        assert!(verify_formula(&github_hosted_migrate).is_err());
+
+        let unversioned_migrate =
+            canonical_migrate.replace("busbar-migrate-#{version}-", "busbar-migrate-");
+        assert!(verify_formula(&unversioned_migrate).is_err());
+
+        let hardcoded_version_migrate =
+            canonical_migrate.replace("busbar-migrate-#{version}-", "busbar-migrate-1.6.0-");
+        assert!(verify_formula(&hardcoded_version_migrate).is_err());
     }
 }

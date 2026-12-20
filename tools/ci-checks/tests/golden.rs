@@ -335,7 +335,7 @@ fn formula_check_script_propagates_release_checksum_failures() {
     for (binary, prefix) in [
         ("busbar", "BUSBAR"),
         ("busbar-lite", "BUSBAR"),
-        ("busbar-migrate", "BUSBAR"),
+        ("busbar-migrate", "BUSBAR_MIGRATE"),
         ("busbar-admin", "BUSBAR_ADMIN"),
     ] {
         let file = format!("Formula/{binary}.rb");
@@ -356,10 +356,11 @@ fn formula_check_script_propagates_release_checksum_failures() {
             .zip(assets)
             .map(|(digest, asset)| format!("{digest}  {asset}\n"))
             .collect();
-        let manifest_file = if prefix == "BUSBAR" {
-            "busbar.sums"
-        } else {
-            "busbar-admin.sums"
+        let manifest_file = match prefix {
+            "BUSBAR" => "busbar.sums",
+            "BUSBAR_MIGRATE" => "busbar-migrate.sums",
+            "BUSBAR_ADMIN" => "busbar-admin.sums",
+            _ => unreachable!(),
         };
         let path = work.join(manifest_file);
         let mut entries = fs::read_to_string(&path).unwrap_or_default();
