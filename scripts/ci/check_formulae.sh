@@ -23,7 +23,11 @@ $normalized
 EOF
 }
 command -v ruby >/dev/null || { echo "FAIL: no ruby on this host; the formulae cannot be parsed" >&2; exit 1; }
-for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
+engine_files=Formula/busbar.rb
+for f in Formula/busbar-lite.rb Formula/busbar-migrate.rb; do
+  if [ -e "$f" ] || [ -L "$f" ]; then engine_files="$engine_files $f"; fi
+done
+for f in $engine_files Formula/busbar-admin.rb core-submission/busbar.rb; do
   # A real parse: a formula with a syntax error fails here (`brew style`/`brew audit` still run on the maintainer's machine).
   ruby -c "$f" >/dev/null || err "$f: Ruby syntax error (ruby -c)"
   last=$(tail -n 1 "$f")
@@ -31,10 +35,10 @@ for f in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
   retired=$(grep_allow_no_match -c 'BUSBAR_PROVIDERS' "$f")
   [ "$retired" -eq 0 ] || err "$f: references retired BUSBAR_PROVIDERS env var"
 done
-for f in Formula/busbar.rb Formula/busbar-admin.rb; do
+for f in $engine_files Formula/busbar-admin.rb; do
   case "$f" in
-    Formula/busbar.rb) release_repo=GetBusbar/busbar ;;
     Formula/busbar-admin.rb) release_repo=GetBusbar/busbar-cli-admin ;;
+    *) release_repo=GetBusbar/busbar ;;
   esac
   # Capture the normalized file first so a read failure cannot be masked.
   normalized=$(sed "s/$cr\$//" "$f")
@@ -55,7 +59,7 @@ EOF
   [ -z "$duplicates" ] || err "$f: duplicate sha256"
   b_all=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*([+*/%&|^-]|\*\*|<<|>>|\|\||&&)?=([^=~>]|$)')
   case "$f" in
-    Formula/busbar.rb)
+    Formula/busbar.rb|Formula/busbar-lite.rb|Formula/busbar-migrate.rb)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar/v#\{version\})"(\.freeze)?$')
       [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} or https://getbusbar.com/download/busbar/v#{version} line"
       ;;
@@ -68,10 +72,18 @@ EOF
   [ "$valid_urls" -eq "$urls" ] || err "$f: url not under #{BASE}"
   hard=$(count_formula_lines '^[[:space:]]*url .*[0-9]+\.[0-9]+\.[0-9]+')
   [ "$hard" -eq 0 ] || err "$f: hard-coded release in url"
-  ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$release_repo" || err "$f: tap formula bindings"
+  version=$(ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$release_repo") || err "$f: tap formula bindings"
+  case "$f" in
+    Formula/busbar.rb) engine_version=$version ;;
+    Formula/busbar-admin.rb) ;;
+    *) [ "$version" = "$engine_version" ] || err "$f: version must match busbar" ;;
+  esac
   bumps=$(grep_allow_no_match -Fc 'bump.yml' "$f")
   [ "$bumps" -eq 0 ] || err "$f: references bump.yml"
 done
+case "$engine_version" in
+  0.*|1.[0-5].*) [ "$engine_files" = Formula/busbar.rb ] || err "companions require Busbar 1.6.0 or later" ;;
+esac
 verify_release_checksums() {
   if [ -z "$3" ] || [ -z "$4" ] || [ -z "$5" ]; then
     err "$1: ${2}_SHA256SUMS, ${2}_EXPECTED_VERSION, and ${2}_RELEASE_TAG must all be nonempty for release verification"
@@ -81,8 +93,10 @@ verify_release_checksums() {
   fi
 }
 if [ -n "${BUSBAR_SHA256SUMS+x}${BUSBAR_EXPECTED_VERSION+x}${BUSBAR_RELEASE_TAG+x}" ]; then
-  verify_release_checksums Formula/busbar.rb BUSBAR "${BUSBAR_SHA256SUMS-}" \
-    "${BUSBAR_EXPECTED_VERSION-}" "${BUSBAR_RELEASE_TAG-}"
+  for f in $engine_files; do
+    verify_release_checksums "$f" BUSBAR "${BUSBAR_SHA256SUMS-}" \
+      "${BUSBAR_EXPECTED_VERSION-}" "${BUSBAR_RELEASE_TAG-}"
+  done
 fi
 if [ -n "${BUSBAR_ADMIN_SHA256SUMS+x}${BUSBAR_ADMIN_EXPECTED_VERSION+x}${BUSBAR_ADMIN_RELEASE_TAG+x}" ]; then
   verify_release_checksums Formula/busbar-admin.rb BUSBAR_ADMIN "${BUSBAR_ADMIN_SHA256SUMS-}" \
@@ -102,6 +116,8 @@ $targets
 EOF
 )
 [ "$u" = "busbar
-busbar-admin" ] || err "README brew upgrade targets: '$u'"
+busbar-admin
+busbar-lite
+busbar-migrate" ] || err "README brew upgrade targets: '$u'"
 [ "$fail" -eq 0 ] && echo "formula checks OK"
 exit "$fail"

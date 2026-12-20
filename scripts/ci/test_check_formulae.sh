@@ -58,7 +58,7 @@ set -eu
 [ "${FAIL_SET_SHAS:-0}" -eq 0 ] || exit 42
 [ "$#" -eq 5 ] && [ "$2" = --check-shas ] || exit 1
 case "$1" in
-  Formula/busbar.rb)
+  Formula/busbar.rb|Formula/busbar-lite.rb|Formula/busbar-migrate.rb)
     { [ "$3" = '--checksums=busbar sums' ] || [ "$3" = '--checksums=--busbar.sums' ]; } &&
       [ "$4" = '--expected-version=1.2.3' ] && [ "$5" = '--release-tag=v1.2.3' ] ;;
   Formula/busbar-admin.rb)
@@ -76,7 +76,9 @@ chmod +x "$tmp/bin/set-shas"
     BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
     sh "$repo/scripts/ci/check_formulae.sh"
 ) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
-printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
+for f in Formula/busbar.rb Formula/busbar-lite.rb Formula/busbar-migrate.rb Formula/busbar-admin.rb; do
+  if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+done | diff - "$tmp/checksum-calls"
 : > "$tmp/checksum-calls"
 (
   cd "$tmp"
@@ -85,7 +87,9 @@ printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-
     BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
     sh "$repo/scripts/ci/check_formulae.sh"
 ) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
-printf '%s\n' Formula/busbar.rb Formula/busbar-admin.rb | diff - "$tmp/checksum-calls"
+for f in Formula/busbar.rb Formula/busbar-lite.rb Formula/busbar-migrate.rb Formula/busbar-admin.rb; do
+  if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+done | diff - "$tmp/checksum-calls"
 (
   export PATH="$tmp/bin:$PATH" FAIL_SET_SHAS=1
   export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
@@ -615,7 +619,7 @@ export real_grep
 cat > "$tmp/bin/grep" <<'EOF'
 #!/bin/sh
 case "$2" in
-  *'brew upgrade'*) printf '%s\n' 'brew upgrade busbar' 'brew upgrade busbar-admin'; exit 2 ;;
+  *'brew upgrade'*) printf '%s\n' 'brew upgrade busbar' 'brew upgrade busbar-admin' 'brew upgrade busbar-lite' 'brew upgrade busbar-migrate'; exit 2 ;;
 esac
 exec "$real_grep" "$@"
 EOF

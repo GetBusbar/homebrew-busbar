@@ -4,7 +4,7 @@ This directory holds a **core-ready, build-from-source** formula for `busbar`, k
 separate from the tap's `Formula/busbar.rb` (which installs the prebuilt release
 binary for fast local installs).
 
-`homebrew-core` does **not** accept prebuilt-binary formulae — it compiles from
+`homebrew-core` does **not** accept prebuilt-binary formulae - it compiles from
 source. This `busbar.rb` does that (`depends_on "rust" => :build`, `cargo install`),
 and has been verified locally:
 
@@ -22,6 +22,6 @@ and has been verified locally:
    one more time, then open a PR to homebrew/homebrew-core.
 
 Remaining gates are outside the formula: (a) Homebrew's Linux CI must build it
-(jemalloc-on-Linux), and (b) **notability** — core reviewers gauge project traction,
+(jemalloc-on-Linux), and (b) **notability** - core reviewers gauge project traction,
 and are wary of brand-new self-submissions. Best submitted once the project has
 more stars/usage.

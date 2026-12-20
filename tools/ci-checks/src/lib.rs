@@ -2159,6 +2159,12 @@ fn live_tap_identity(
         let target_id = (target.dev(), target.ino());
         for (rel, class_name, repo) in [
             ("Formula/busbar.rb", "Busbar", "GetBusbar/busbar"),
+            ("Formula/busbar-lite.rb", "BusbarLite", "GetBusbar/busbar"),
+            (
+                "Formula/busbar-migrate.rb",
+                "BusbarMigrate",
+                "GetBusbar/busbar",
+            ),
             (
                 "Formula/busbar-admin.rb",
                 "BusbarAdmin",
@@ -2184,6 +2190,10 @@ fn live_tap_identity(
     }
     if file.eq_ignore_ascii_case("busbar.rb") {
         Some(("Busbar", "GetBusbar/busbar"))
+    } else if file.eq_ignore_ascii_case("busbar-lite.rb") {
+        Some(("BusbarLite", "GetBusbar/busbar"))
+    } else if file.eq_ignore_ascii_case("busbar-migrate.rb") {
+        Some(("BusbarMigrate", "GetBusbar/busbar"))
     } else if file.eq_ignore_ascii_case("busbar-admin.rb") {
         Some(("BusbarAdmin", "GetBusbar/busbar-cli-admin"))
     } else {
@@ -2300,6 +2310,7 @@ fn extract_slots(
     let mut scopes = vec![(0, empty, false)];
     let mut requirements = Vec::new();
     let mut documented_targets = None;
+    let mut lite = false;
     let required_class = live_identity.map(|(class_name, _)| class_name);
     let required_repo = live_identity.map(|(_, repo)| repo);
     let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
@@ -2512,14 +2523,17 @@ fn extract_slots(
                             }
                             seen_formula_class = true;
                         }
+                        lite = class_name == Some("BusbarLite");
                         documented_targets = class_name.and_then(|name| match name {
-                            "Busbar" => Some(&BUSBAR_TARGETS[..]),
+                            "Busbar" | "BusbarLite" | "BusbarMigrate" => Some(&BUSBAR_TARGETS[..]),
                             "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
                             _ => None,
                         });
                         if required_repo.is_none() {
                             approved_repos = class_name.and_then(|name| match name {
-                                "Busbar" => Some(&BUSBAR_APPROVED_REPOS[..]),
+                                "Busbar" | "BusbarLite" | "BusbarMigrate" => {
+                                    Some(&BUSBAR_APPROVED_REPOS[..])
+                                }
                                 "BusbarAdmin" => Some(&BUSBAR_ADMIN_LIVE_REPOS[..]),
                                 _ => None,
                             });
@@ -2571,6 +2585,18 @@ fn extract_slots(
             }
         }
     }
+    // Only the exact pair of raw Linux core binaries has implicit OS names.
+    // The class-level Linux dependency must exclude macOS independently.
+    let raw_lite = lite
+        && seen_assets.len() == 2
+        && seen_assets.contains("busbar-aarch64")
+        && seen_assets.contains("busbar-x86_64")
+        && requirements.iter().any(|&(scope, requirement, _)| {
+            scopes[scope].0 == 0 && requirement.os == Some(TargetOs::Linux)
+        });
+    if raw_lite {
+        documented_targets = Some(&BUSBAR_TARGETS[2..]);
+    }
     let supported = documented_targets.unwrap_or(&explicit_targets);
     for &(scope, requirement, declaration) in &requirements {
         for &(os, arch) in supported {
@@ -2596,7 +2622,17 @@ fn extract_slots(
         let (os, arch) = selected
             .next()
             .ok_or_else(|| format!("archive '{}' has no active documented target", slot.asset))?;
-        verify_block_binding(&slot.asset, Some(os), Some(arch))?;
+        if raw_lite {
+            let expected = match arch {
+                TargetArch::Arm64 => "busbar-aarch64",
+                TargetArch::X86_64 => "busbar-x86_64",
+            };
+            if os != TargetOs::Linux || slot.asset != expected {
+                return Err(format!("incorrect Linux Lite binary {}", slot.asset));
+            }
+        } else {
+            verify_block_binding(&slot.asset, Some(os), Some(arch))?;
+        }
         if selected.next().is_some() {
             return Err(format!(
                 "archive '{}' selects multiple documented targets",
