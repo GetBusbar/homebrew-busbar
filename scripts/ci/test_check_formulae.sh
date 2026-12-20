@@ -24,6 +24,7 @@ with_extra_test() {
 
 unset BUSBAR_SHA256SUMS BUSBAR_ADMIN_SHA256SUMS BUSBAR_EXPECTED_VERSION BUSBAR_ADMIN_EXPECTED_VERSION
 unset BUSBAR_RELEASE_TAG BUSBAR_ADMIN_RELEASE_TAG
+unset BUSBAR_MIGRATE_SHA256SUMS BUSBAR_MIGRATE_EXPECTED_VERSION BUSBAR_MIGRATE_RELEASE_TAG
 sh scripts/ci/check_formulae.sh >/dev/null
 
 for prefix in BUSBAR BUSBAR_ADMIN; do
@@ -94,6 +95,11 @@ done | diff - "$tmp/checksum-calls"
   export PATH="$tmp/bin:$PATH" FAIL_SET_SHAS=1
   export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
   reject 'Formula/busbar.rb: release checksum verification'
+)
+(
+  export PATH="$tmp/bin:$PATH"
+  export BUSBAR_MIGRATE_SHA256SUMS='migrate sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
+  reject 'Formula/busbar-migrate.rb: missing formula for BUSBAR_MIGRATE release verification'
 )
 
 awk '

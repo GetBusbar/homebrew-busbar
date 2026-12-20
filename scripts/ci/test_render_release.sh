@@ -78,6 +78,17 @@ reject_cmd "$tmp/bad-mig-digest" ruby scripts/render-release.rb --migrate-sums "
   v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-mig-digest"
 reject_cmd "$tmp/bad-mig-pair" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" \
   v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-mig-pair"
+# Fail closed on repeated manifest / approval-digest options or unknown flags.
+reject_cmd "$tmp/bad-dup-mig-sums-1" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-sums "$tmp/migrate.sums" \
+  --migrate-digest "$migrate_digest" v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-dup-mig-sums-1"
+reject_cmd "$tmp/bad-dup-mig-sums-2" ruby scripts/render-release.rb --migrate-sums="$tmp/migrate.sums" --migrate-sums "$tmp/migrate.sums" \
+  --migrate-digest "$migrate_digest" v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-dup-mig-sums-2"
+reject_cmd "$tmp/bad-dup-mig-digest-1" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" \
+  --migrate-digest "$migrate_digest" --migrate-digest "$migrate_digest" v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-dup-mig-digest-1"
+reject_cmd "$tmp/bad-dup-mig-digest-2" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" \
+  --migrate-digest="$migrate_digest" --migrate-digest="$migrate_digest" v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-dup-mig-digest-2"
+reject_cmd "$tmp/bad-unknown-sums" ruby scripts/render-release.rb --sums "$tmp/engine.sums" --digest "$engine_digest" \
+  v9.8.7 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-unknown-sums" busbar
 
 sed '/busbar-migrate-9\.8\.7\.cdx\.json/d' "$tmp/migrate.good" > "$tmp/migrate-nosbom.sums"
 reject_cmd "$tmp/bad-mig-nosbom" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate-nosbom.sums" \
@@ -182,4 +193,175 @@ reject "BASE must be one"
 cp "$tmp/canonical/busbar.rb" "$tmp/Formula/busbar.rb"
 sed 's@busbar-migrate-#{version}-aarch64@busbar-migrate-aarch64@' "$tmp/canonical/busbar-migrate.rb" > "$tmp/Formula/busbar-migrate.rb"
 reject "incorrect platform archive set"
+
+# Fail closed: check_formula_bindings.rb must reject Linux-only Lite, legacy Lite archives,
+# and engine-hosted unversioned (or versioned) Migrate formulae.
+cat > "$tmp/Formula/busbar-lite.rb" <<'EOF'
+class BusbarLite < Formula
+  desc "Minimal LLM gateway engine for signed drop-in plugins"
+  homepage "https://getbusbar.com"
+  version "9.8.7"
+  license "Apache-2.0"
+
+  BASE = "https://getbusbar.com/download/busbar/v#{version}".freeze
+
+  depends_on :linux
+
+  on_linux do
+    on_arm do
+      url "#{BASE}/busbar-aarch64"
+      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+    end
+    on_intel do
+      url "#{BASE}/busbar-x86_64"
+      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+    end
+  end
+
+  def install
+    bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"
+  end
+
+  test do
+    assert_match(/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-lite --version"))
+  end
+end
+EOF
+reject "depends_on linux does not match enclosing platform target"
+
+cat > "$tmp/Formula/busbar-lite.rb" <<'EOF'
+class BusbarLite < Formula
+  desc "Minimal LLM gateway engine for signed drop-in plugins"
+  homepage "https://getbusbar.com"
+  version "9.8.7"
+  license "Apache-2.0"
+
+  BASE = "https://getbusbar.com/download/busbar/v#{version}".freeze
+
+  on_macos do
+    on_arm do
+      url "#{BASE}/busbar-lite-aarch64-apple-darwin.tar.gz"
+      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+    end
+    on_intel do
+      url "#{BASE}/busbar-lite-x86_64-apple-darwin.tar.gz"
+      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "#{BASE}/busbar-lite-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "3333333333333333333333333333333333333333333333333333333333333333"
+    end
+    on_intel do
+      url "#{BASE}/busbar-lite-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "4444444444444444444444444444444444444444444444444444444444444444"
+    end
+  end
+
+  def install
+    bin.install "busbar-lite"
+  end
+
+  test do
+    assert_match(/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-lite --version"))
+  end
+end
+EOF
+reject "expected platform-specific busbar-lite install"
+cp "$tmp/canonical/busbar-lite.rb" "$tmp/Formula/busbar-lite.rb"
+
+cat > "$tmp/Formula/busbar-migrate.rb" <<'EOF'
+class BusbarMigrate < Formula
+  desc "Standalone Busbar 1.5.5 to 1.6.0 configuration migration tool"
+  homepage "https://getbusbar.com"
+  version "9.8.7"
+  license "Apache-2.0"
+
+  BASE = "https://getbusbar.com/download/busbar/v#{version}".freeze
+
+  on_macos do
+    on_arm do
+      url "#{BASE}/busbar-migrate-aarch64-apple-darwin.tar.gz"
+      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+    end
+    on_intel do
+      url "#{BASE}/busbar-migrate-x86_64-apple-darwin.tar.gz"
+      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "#{BASE}/busbar-migrate-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "3333333333333333333333333333333333333333333333333333333333333333"
+    end
+    on_intel do
+      url "#{BASE}/busbar-migrate-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "4444444444444444444444444444444444444444444444444444444444444444"
+    end
+  end
+
+  def install
+    bin.install "busbar-migrate"
+  end
+
+  test do
+    assert_match(/\Abusbar-migrate #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-migrate --version"))
+  end
+end
+EOF
+reject "BASE must be one https://getbusbar.com/download/busbar-migrate/v#{version} line"
+if ruby "$repo/scripts/ci/check_formula_bindings.rb" "$tmp/Formula/busbar-migrate.rb" GetBusbar/busbar > "$tmp/log" 2>&1; then
+  echo "FAIL: check_formula_bindings.rb accepted engine-hosted unversioned migrate formula" >&2
+  exit 1
+fi
+cp "$tmp/canonical/busbar-migrate.rb" "$tmp/Formula/busbar-migrate.rb"
+
+# Fail closed: release checksum verification with BusbarMigrate present must require
+# standalone BUSBAR_MIGRATE_* vars and never route Migrate through engine checksums.
+mkdir -p "$tmp/fake-bin"
+cat > "$tmp/fake-bin/set-shas" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s %s %s %s\n' "$1" "$3" "$4" "$5" >> checksum-calls
+case "$1" in
+  Formula/busbar.rb|Formula/busbar-lite.rb)
+    [ "$3" = '--checksums=engine.sums' ] && [ "$4" = '--expected-version=9.8.7' ] && [ "$5" = '--release-tag=v9.8.7' ] ;;
+  Formula/busbar-migrate.rb)
+    [ "$3" = '--checksums=migrate.sums' ] && [ "$4" = '--expected-version=9.8.7' ] && [ "$5" = '--release-tag=v9.8.7' ] ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/fake-bin/set-shas"
+: > "$tmp/checksum-calls"
+if (
+  cd "$tmp"
+  PATH="$tmp/fake-bin:$PATH" BUSBAR_SHA256SUMS=engine.sums BUSBAR_EXPECTED_VERSION=9.8.7 BUSBAR_RELEASE_TAG=v9.8.7 \
+    sh "$repo/scripts/ci/check_formulae.sh"
+) > "$tmp/log" 2>&1 || ! grep -Fq 'BUSBAR_MIGRATE_SHA256SUMS, BUSBAR_MIGRATE_EXPECTED_VERSION, and BUSBAR_MIGRATE_RELEASE_TAG must all be nonempty' "$tmp/log"; then
+  cat "$tmp/log" >&2
+  echo "FAIL: check_formulae.sh must fail closed when BusbarMigrate is present without BUSBAR_MIGRATE_* vars" >&2
+  exit 1
+fi
+if grep -Fq 'Formula/busbar-migrate.rb' "$tmp/checksum-calls"; then
+  echo "FAIL: BusbarMigrate was routed through engine checksum verification" >&2
+  cat "$tmp/checksum-calls" >&2
+  exit 1
+fi
+
+: > "$tmp/checksum-calls"
+(
+  cd "$tmp"
+  PATH="$tmp/fake-bin:$PATH" \
+    BUSBAR_SHA256SUMS=engine.sums BUSBAR_EXPECTED_VERSION=9.8.7 BUSBAR_RELEASE_TAG=v9.8.7 \
+    BUSBAR_MIGRATE_SHA256SUMS=migrate.sums BUSBAR_MIGRATE_EXPECTED_VERSION=9.8.7 BUSBAR_MIGRATE_RELEASE_TAG=v9.8.7 \
+    sh "$repo/scripts/ci/check_formulae.sh"
+) > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+printf '%s\n' \
+  'Formula/busbar.rb --checksums=engine.sums --expected-version=9.8.7 --release-tag=v9.8.7' \
+  'Formula/busbar-lite.rb --checksums=engine.sums --expected-version=9.8.7 --release-tag=v9.8.7' \
+  'Formula/busbar-migrate.rb --checksums=migrate.sums --expected-version=9.8.7 --release-tag=v9.8.7' | diff - "$tmp/checksum-calls"
+
 echo "canonical macOS+Linux Lite and standalone busbar-migrate rendering OK"

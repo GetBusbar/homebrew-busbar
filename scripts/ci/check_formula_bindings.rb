@@ -156,13 +156,8 @@ def archive(args, version)
   match[1]
 end
 
-def verify_archive(asset, os, arch, lite_mode)
-  if lite_mode == :linux_raw
-    expected = arch == :arm64 ? "busbar-aarch64" : "busbar-x86_64"
-    raise "incorrect Linux Lite binary #{asset}" unless os == :linux && asset == expected
-
-    return
-  elsif lite_mode == :full_raw
+def verify_archive(asset, os, arch, raw_lite)
+  if raw_lite
     if os == :macos
       expected = arch == :arm64 ? "busbar-aarch64-apple-darwin-lite" : "busbar-x86_64-apple-darwin-lite"
       raise "incorrect macOS Lite binary #{asset}" unless asset == expected
@@ -382,16 +377,18 @@ def verify_base(statements, tree, version_index, release_repo, binary)
   end
   parts = string_parts([value])
   prefix, interpolation = parts
-  allowed_prefixes = ["https://github.com/#{release_repo}/releases/download/v"]
-  allowed_prefixes << "https://getbusbar.com/download/busbar/v" if release_repo == "GetBusbar/busbar"
-  if binary == "busbar-migrate" && release_repo == "GetBusbar/busbar"
-    allowed_prefixes << "https://getbusbar.com/download/busbar-migrate/v"
-  end
+  allowed_prefixes = if binary == "busbar-migrate"
+                       ["https://getbusbar.com/download/busbar-migrate/v"]
+                     else
+                       prefixes = ["https://github.com/#{release_repo}/releases/download/v"]
+                       prefixes << "https://getbusbar.com/download/busbar/v" if release_repo == "GetBusbar/busbar"
+                       prefixes
+                     end
   unless parts.size == 2 && prefix[0] == :@tstring_content &&
          allowed_prefixes.include?(prefix[1]) &&
          interpolation[0] == :string_embexpr && interpolation[1].size == 1 &&
          interpolation.dig(1, 0, 0) == :vcall && interpolation.dig(1, 0, 1, 1) == "version"
-    raise "BASE must reference the approved GitHub release URL"
+    raise "BASE must reference the approved release URL"
   end
   prefix[1]
 end
@@ -491,15 +488,8 @@ def checked_body(body, label)
   body[1]
 end
 
-def verify_install(statements, binary, lite_mode)
-  if lite_mode == :linux_raw
-    install = 'bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"'
-    unless without_token_positions(install_body(statements)) == without_token_positions(Ripper.sexp(install)[1])
-      raise "expected architecture-specific busbar-lite install"
-    end
-
-    return
-  elsif lite_mode == :full_raw
+def verify_install(statements, binary, raw_lite)
+  if raw_lite
     install = <<~RUBY
       if OS.mac?
         bin.install (Hardware::CPU.arm? ? "busbar-aarch64-apple-darwin-lite" : "busbar-x86_64-apple-darwin-lite") => "busbar-lite"
@@ -735,38 +725,20 @@ begin
     verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
-  linux_raw_lite = binary == "busbar-lite" && statements.any? { |node| dependencies[node.object_id] == [[:linux, nil]] }
   version, version_index = verify_version(statements, release_repo, source, source_lines)
-  full_raw_lite = false
-  if release_repo && binary == "busbar-lite" && !linux_raw_lite
-    declared_assets = declarations(tree, "url").map do |node|
-      args = command(node, "url")
-      archive(args, version) if args
-    rescue RuntimeError
-      nil
-    end.compact
-    full_raw_lite = declared_assets.any? { |a| a.end_with?("-apple-darwin-lite") }
-  end
-  lite_mode = if linux_raw_lite
-                :linux_raw
-              elsif full_raw_lite
-                :full_raw
-              else
-                :archive
-              end
-  supported = targets.drop(2) if lite_mode == :linux_raw
+  raw_lite = !release_repo.nil? && binary == "busbar-lite"
   excluded = []
   verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   verify_dependency_coverage(dependencies)
   # The source formula has a single source tarball and builds on the host.
   if release_repo
-    verify_install(statements, binary, lite_mode)
+    verify_install(statements, binary, raw_lite)
     verify_prebuilt_test(statements, binary)
-    base_prefix = verify_base(statements, tree, version_index, release_repo, binary)
+    verify_base(statements, tree, version_index, release_repo, binary)
     assets = {}
     validated_urls = []
     validated_shas = []
-    verify_scope(statements, version, assets, validated_urls, validated_shas, targets - excluded, supported, lite_mode)
+    verify_scope(statements, version, assets, validated_urls, validated_shas, targets - excluded, supported, raw_lite)
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end
@@ -774,18 +746,18 @@ begin
       raise "unvalidated sha256 declarations outside modeled url/sha256 pairs"
     end
 
-    expected = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
-    expected << "aarch64-unknown-linux-gnu" unless binary == "busbar-admin"
-    stem = if binary == "busbar-admin"
-             "#{binary}-v#{version}"
-           elsif binary == "busbar-migrate" && base_prefix == "https://getbusbar.com/download/busbar-migrate/v"
-             "#{binary}-#{version}"
-           else
-             binary
-           end
-    expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
-    expected = %w[busbar-aarch64 busbar-x86_64] if lite_mode == :linux_raw
-    expected = %w[busbar-aarch64-apple-darwin-lite busbar-x86_64-apple-darwin-lite busbar-aarch64 busbar-x86_64] if lite_mode == :full_raw
+    expected = if raw_lite
+                 %w[busbar-aarch64-apple-darwin-lite busbar-x86_64-apple-darwin-lite busbar-aarch64 busbar-x86_64]
+               else
+                 arch_targets = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
+                 arch_targets << "aarch64-unknown-linux-gnu" unless binary == "busbar-admin"
+                 stem = case binary
+                        when "busbar-admin" then "#{binary}-v#{version}"
+                        when "busbar-migrate" then "#{binary}-#{version}"
+                        else binary
+                        end
+                 arch_targets.map { |target| "#{stem}-#{target}.tar.gz" }
+               end
     raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == supported.sort
     puts version
   else

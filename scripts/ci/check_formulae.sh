@@ -2,8 +2,8 @@
 # Check Ruby syntax, tap structure, and the archive selected by each platform block.
 # Hermetic CI checks syntax, bindings, and digest uniqueness without fetching release assets.
 # Release publishing can supply verified SHA256SUMS files inside the checkout via
-# BUSBAR_SHA256SUMS and BUSBAR_ADMIN_SHA256SUMS, with the corresponding
-# *_EXPECTED_VERSION and *_RELEASE_TAG set and set-shas on PATH.
+# BUSBAR_SHA256SUMS, BUSBAR_MIGRATE_SHA256SUMS, and BUSBAR_ADMIN_SHA256SUMS, with
+# the corresponding *_EXPECTED_VERSION and *_RELEASE_TAG set and set-shas on PATH.
 set -eu
 fail=0
 cr=$(printf '\r')
@@ -64,8 +64,8 @@ EOF
       [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} or https://getbusbar.com/download/busbar/v#{version} line"
       ;;
     Formula/busbar-migrate.rb)
-      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar(-migrate)?/v#\{version\})"(\.freeze)?$')
-      [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://getbusbar.com/download/busbar-migrate/v#{version}, https://getbusbar.com/download/busbar/v#{version}, or https://github.com/$release_repo/releases/download/v#{version} line"
+      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://getbusbar\.com/download/busbar-migrate/v#\{version\}"(\.freeze)?$')
+      [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://getbusbar.com/download/busbar-migrate/v#{version} line"
       ;;
     *)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
@@ -98,7 +98,10 @@ verify_release_checksums() {
 }
 if [ -n "${BUSBAR_SHA256SUMS+x}${BUSBAR_EXPECTED_VERSION+x}${BUSBAR_RELEASE_TAG+x}" ]; then
   for f in $engine_files; do
-    if [ "$f" = Formula/busbar-migrate.rb ] && [ -n "${BUSBAR_MIGRATE_SHA256SUMS+x}${BUSBAR_MIGRATE_EXPECTED_VERSION+x}${BUSBAR_MIGRATE_RELEASE_TAG+x}" ]; then
+    if [ "$f" = Formula/busbar-migrate.rb ]; then
+      if [ -z "${BUSBAR_MIGRATE_SHA256SUMS+x}${BUSBAR_MIGRATE_EXPECTED_VERSION+x}${BUSBAR_MIGRATE_RELEASE_TAG+x}" ]; then
+        err "Formula/busbar-migrate.rb: BUSBAR_MIGRATE_SHA256SUMS, BUSBAR_MIGRATE_EXPECTED_VERSION, and BUSBAR_MIGRATE_RELEASE_TAG must all be nonempty for release verification"
+      fi
       continue
     fi
     verify_release_checksums "$f" BUSBAR "${BUSBAR_SHA256SUMS-}" \
@@ -109,6 +112,8 @@ if [ -n "${BUSBAR_MIGRATE_SHA256SUMS+x}${BUSBAR_MIGRATE_EXPECTED_VERSION+x}${BUS
   if [ -e Formula/busbar-migrate.rb ] || [ -L Formula/busbar-migrate.rb ]; then
     verify_release_checksums Formula/busbar-migrate.rb BUSBAR_MIGRATE "${BUSBAR_MIGRATE_SHA256SUMS-}" \
       "${BUSBAR_MIGRATE_EXPECTED_VERSION-}" "${BUSBAR_MIGRATE_RELEASE_TAG-}"
+  else
+    err "Formula/busbar-migrate.rb: missing formula for BUSBAR_MIGRATE release verification"
   fi
 fi
 if [ -n "${BUSBAR_ADMIN_SHA256SUMS+x}${BUSBAR_ADMIN_EXPECTED_VERSION+x}${BUSBAR_ADMIN_RELEASE_TAG+x}" ]; then

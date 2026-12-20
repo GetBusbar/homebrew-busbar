@@ -10,16 +10,20 @@ i = 0
 while i < ARGV.length
   arg = ARGV[i]
   if arg == "--migrate-sums"
+    abort "duplicate --migrate-sums option" unless migrate_manifest.nil?
     i += 1
     abort usage if i >= ARGV.length
     migrate_manifest = ARGV[i]
   elsif arg.start_with?("--migrate-sums=")
+    abort "duplicate --migrate-sums option" unless migrate_manifest.nil?
     migrate_manifest = arg.delete_prefix("--migrate-sums=")
   elsif arg == "--migrate-digest"
+    abort "duplicate --migrate-digest option" unless migrate_approved.nil?
     i += 1
     abort usage if i >= ARGV.length
     migrate_approved = ARGV[i]
   elsif arg.start_with?("--migrate-digest=")
+    abort "duplicate --migrate-digest option" unless migrate_approved.nil?
     migrate_approved = arg.delete_prefix("--migrate-digest=")
   elsif arg == "--"
     positional.concat(ARGV[(i + 1)..])
