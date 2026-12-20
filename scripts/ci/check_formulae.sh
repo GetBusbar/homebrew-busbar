@@ -64,7 +64,7 @@ EOF
       [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} or https://getbusbar.com/download/busbar/v#{version} line"
       ;;
     Formula/busbar-migrate.rb)
-      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar(?:-migrate)?/v#\{version\})"(\.freeze)?$')
+      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar(-migrate)?/v#\{version\})"(\.freeze)?$')
       [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://getbusbar.com/download/busbar-migrate/v#{version}, https://getbusbar.com/download/busbar/v#{version}, or https://github.com/$release_repo/releases/download/v#{version} line"
       ;;
     *)

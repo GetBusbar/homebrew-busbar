@@ -73,10 +73,11 @@ selected = packages.keys if selected.empty?
 formulae = selected.map do |name|
   desc = packages.fetch(name) { abort "unknown package #{name}" }
   klass = name.split("-").map(&:capitalize).join
-  migrate_tool = name == "busbar-migrate" &&
-                 (!migrate_hashes.nil? ||
-                  hashes.keys.any? { |file| file.start_with?("busbar-migrate-#{version}-") && file.end_with?(".tar.gz") })
-  pkg_hashes = name == "busbar-migrate" && migrate_hashes ? migrate_hashes : hashes
+  migrate_tool = name == "busbar-migrate"
+  if migrate_tool && migrate_hashes.nil?
+    abort "busbar-migrate requires --migrate-sums and --migrate-digest"
+  end
+  pkg_hashes = migrate_tool ? migrate_hashes : hashes
   base_project = migrate_tool ? "busbar-migrate" : "busbar"
   source = <<~FORMULA
     class #{klass} < Formula
@@ -87,20 +88,16 @@ formulae = selected.map do |name|
 
       BASE = "https://getbusbar.com/download/#{base_project}/v\#{version}".freeze
   FORMULA
-  # Engine releases publish desktop macOS Lite binaries (`busbar-<triple>-lite`)
-  # alongside raw Linux Lite binaries (`busbar-<arch>`). A partial archive set
-  # must never fall back to raw files.
-  raw = name == "busbar-lite" && hashes.keys.none? { |file| file.start_with?("busbar-lite-") && file.end_with?(".tar.gz") }
-  macos_raw_lite = raw && hashes.keys.any? { |file| file.start_with?("busbar-") && file.end_with?("-apple-darwin-lite") }
+  # Canonical 1.6.0+ engine releases publish signed macOS Lite binaries
+  # (`busbar-<arch>-apple-darwin-lite`) alongside Linux raw Lite binaries
+  # (`busbar-<arch>`). Require all four canonical raw Lite binaries and fail
+  # closed if macOS Lite binaries are absent or only legacy archives exist.
+  raw_lite = name == "busbar-lite"
   platforms = { "macos" => "apple-darwin", "linux" => "unknown-linux-gnu" }
-  if raw && !macos_raw_lite
-    source << "\n  depends_on :linux\n"
-    platforms.delete("macos")
-  end
   platforms.each do |os, target|
     source << "\n  on_#{os} do\n"
     { "arm" => "aarch64", "intel" => "x86_64" }.each do |cpu, arch|
-      if raw
+      if raw_lite
         asset = os == "macos" ? "busbar-#{arch}-#{target}-lite" : "busbar-#{arch}"
         url_asset = asset
       elsif migrate_tool
@@ -117,8 +114,8 @@ formulae = selected.map do |name|
     end
     source << "  end\n"
   end
-  banner = name == "busbar-lite" ? "busbar" : name
-  install_body = if raw && macos_raw_lite
+  banner = raw_lite ? "busbar" : name
+  install_body = if raw_lite
                    <<~INSTALL.chomp
                      if OS.mac?
                        bin.install (Hardware::CPU.arm? ? "busbar-aarch64-apple-darwin-lite" : "busbar-x86_64-apple-darwin-lite") => "busbar-lite"
@@ -126,8 +123,6 @@ formulae = selected.map do |name|
                        bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"
                      end
                    INSTALL
-                 elsif raw
-                   'bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"'
                  else
                    %Q{bin.install "#{name}"}
                  end
