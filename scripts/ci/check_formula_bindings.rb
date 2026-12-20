@@ -727,6 +727,10 @@ begin
   end
   version, version_index = verify_version(statements, release_repo, source, source_lines)
   raw_lite = !release_repo.nil? && binary == "busbar-lite"
+  if release_repo && %w[busbar-lite busbar-migrate].include?(binary) &&
+     (version.split(".").map(&:to_i) <=> [1, 6, 0]).negative?
+    raise "companions require Busbar 1.6.0 or later"
+  end
   excluded = []
   verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   verify_dependency_coverage(dependencies)

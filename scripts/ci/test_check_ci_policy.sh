@@ -12,7 +12,17 @@ reject() {
     fi
 }
 
+sh "$checker"
 sh "$checker" .gitlab-ci.yml
+expect_usage() {
+    status=0
+    sh "$checker" "$@" >/dev/null 2>&1 || status=$?
+    [ "$status" -eq 2 ] || { echo "expected usage error, got $status" >&2; exit 1; }
+}
+expect_usage ''
+expect_usage .gitlab-ci.yml .gitlab-ci.yml
+# A UTF-8 BOM must not become part of the template name.
+printf '\357\273\277.base:\n  timeout: 3h\njob:\n  extends: .base\n' | sh "$checker" /dev/stdin
 awk '
   /^[[:space:]]*#/ { next }
   /^[^[:space:]]/ { job = /^ci-checks:[[:space:]]*$/; rules = mr = 0 }
@@ -219,6 +229,30 @@ reject 'unsupported variable in runner tag: native${BUSBAR_POOL_SUFFIX}' <<'YAML
 job:
   timeout: 3h
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
+YAML
+reject 'unsupported variable in runner tag' <<'YAML'
+job:
+  timeout: 3h
+  tags:
+    - native
+      ${BUSBAR_POOL_SUFFIX}
+YAML
+reject 'unsupported variable in runner tag' <<'YAML'
+job:
+  timeout: 3h
+  tags:
+  - native
+    extra
+    $RUNNER
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+job:
+  tags:
+    - native
+    - linux # $IGNORED
+  timeout: 3h
+  script:
+    - echo $RUNNER
 YAML
 reject 'retired protected runner class: native-protected' <<'YAML'
 job:
