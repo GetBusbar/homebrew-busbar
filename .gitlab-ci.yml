@@ -19,7 +19,6 @@ stages: [check]
   interruptible: true
   timeout: 3h
   variables:
-    DISPATCH_JOB_SIZE: S
     GIT_DEPTH: "1"
 
 # The formulae and README: a Ruby parse (ruby -c) and the tap's structural checks (scripts/ci/check_formulae.sh),
@@ -112,6 +111,6 @@ mirror:
   id_tokens:
     BUSBAR_REACH_ID_TOKEN: {aud: "https://iam.googleapis.com/projects/281421083798/locations/global/workloadIdentityPools/gitlab/providers/ci-vault-reach"}
     BUSBAR_BAO_ID_TOKEN: {aud: "https://vault.deploy.forge.example/v1/auth/gitlab-ci-kv"}
-  variables: {DISPATCH_REUSE: "off", GIT_DEPTH: "0", DISPATCH_JOB_SIZE: XL}
+  variables: {DISPATCH_REUSE: "off", GIT_DEPTH: "0"}
   script:
     - sh scripts/ci/mirror.sh
