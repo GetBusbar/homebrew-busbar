@@ -171,7 +171,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
             && (formula_body.is_some()
                 || events
                     .iter()
-                    .any(|e| matches!(e, BlockEvent::Open(BlockKind::Formula))))
+                    .any(|e| matches!(e, BlockEvent::Open(BlockKind::Formula(_)))))
         {
             if formula_body != Some((depth, brace_depth)) {
                 return Err("nested version declaration in the formula class body".to_string());
@@ -191,7 +191,7 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
                     depth = depth.saturating_sub(1);
                 }
                 BlockEvent::Open(kind) => {
-                    if depth == 0 && brace_depth == 0 && matches!(kind, BlockKind::Formula) {
+                    if depth == 0 && brace_depth == 0 && matches!(kind, BlockKind::Formula(_)) {
                         formula_body = Some((depth + 1, brace_depth));
                     }
                     depth += 1;
@@ -206,16 +206,30 @@ fn formula_version_span(source: &str) -> Result<Option<(usize, usize)>> {
     }
 }
 
-fn formula_class_declaration(code: &str) -> Option<(&str, &str)> {
-    code.strip_prefix("class")
-        .filter(|rest| rest.starts_with(|c: char| matches!(c, ' ' | '\t')))
-        .and_then(|declaration| declaration.split_once('<'))
-        .map(|(name, superclass)| (name.trim(), superclass.trim()))
+fn formula_class_name(code: &str) -> Option<&str> {
+    let (name, superclass) = code
+        .strip_prefix("class")?
+        .strip_prefix([' ', '\t'])?
+        .split_once('<')?;
+    if !matches!(superclass.trim(), "Formula" | "::Formula") {
+        return None;
+    }
+    // Strip at most one supported root qualifier. Leave any remaining
+    // qualification visible so verification can reject it before lookup.
+    let name = name.trim();
+    Some(
+        name.strip_prefix("::")
+            .or_else(|| name.strip_prefix("Object::"))
+            .unwrap_or(name)
+            .trim_start(),
+    )
 }
 
-fn is_formula_class(code: &str) -> bool {
-    formula_class_declaration(code)
-        .is_some_and(|(_, superclass)| matches!(superclass, "Formula" | "::Formula"))
+// Even an ordinary constant can alias Object and hide a known package.
+fn plain_constant(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Returns the explicit formula version, if one is declared.
@@ -488,7 +502,7 @@ struct CodeLine<'a> {
     line: &'a str,
     code: &'a str,
     brace_depth: usize,
-    events: Vec<BlockEvent>,
+    events: Vec<BlockEvent<'a>>,
     inline_declaration: Option<&'static str>,
     heredoc_declaration: Option<&'static str>,
     unsupported_dependency: bool,
@@ -500,16 +514,16 @@ struct CodeLine<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum BlockKind {
-    Formula,
+enum BlockKind<'a> {
+    Formula(&'a str),
     Platform(BlockFrame),
     LexicalScope,
     Closure(usize),
     Other,
 }
 
-enum BlockEvent {
-    Open(BlockKind),
+enum BlockEvent<'a> {
+    Open(BlockKind<'a>),
     Close,
     Alternate,
 }
@@ -799,9 +813,9 @@ enum LocalBlock {
 }
 
 impl LocalBlock {
-    fn new(kind: BlockKind, line_start: usize) -> Self {
+    fn new(kind: BlockKind<'_>, line_start: usize) -> Self {
         match kind {
-            BlockKind::Formula | BlockKind::LexicalScope => Self::Lexical(line_start),
+            BlockKind::Formula(_) | BlockKind::LexicalScope => Self::Lexical(line_start),
             BlockKind::Closure(offset) => Self::Closure(line_start + offset),
             _ => Self::Other,
         }
@@ -825,16 +839,17 @@ impl LocalScopes<'_> {
         // yet to be applied to the persistent scopes. Incrementally fold both
         // completed `;`-separated statements and the open tail segment without
         // cloning `self.blocks`, keeping long lines and deep nesting O(L).
-        let push_event =
-            |prefix_len: &mut usize, delta: &mut Vec<LocalBlock>, event: BlockEvent| match event {
-                BlockEvent::Alternate => {}
-                BlockEvent::Open(kind) => delta.push(LocalBlock::new(kind, line_start)),
-                BlockEvent::Close => {
-                    if delta.pop().is_none() {
-                        *prefix_len = prefix_len.saturating_sub(1);
-                    }
+        let push_event = |prefix_len: &mut usize,
+                          delta: &mut Vec<LocalBlock>,
+                          event: BlockEvent<'_>| match event {
+            BlockEvent::Alternate => {}
+            BlockEvent::Open(kind) => delta.push(LocalBlock::new(kind, line_start)),
+            BlockEvent::Close => {
+                if delta.pop().is_none() {
+                    *prefix_len = prefix_len.saturating_sub(1);
                 }
-            };
+            }
+        };
         let contains = |opener: &usize| {
             self.parameters
                 .get(opener)
@@ -918,15 +933,7 @@ impl LocalScopes<'_> {
                             "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
                         )
                     {
-                        let kind = if is_formula_class(statement) {
-                            BlockKind::Formula
-                        } else if matches!(first, "class" | "module" | "def") {
-                            BlockKind::LexicalScope
-                        } else if let Some(frame) = platform_condition(statement) {
-                            BlockKind::Platform(frame)
-                        } else {
-                            BlockKind::Other
-                        };
+                        let kind = statement_block(statement, first);
                         let mut tail_prefix_len = cache.tail_prefix_len;
                         push_event(
                             &mut tail_prefix_len,
@@ -1868,12 +1875,25 @@ fn platform_condition(statement: &str) -> Option<BlockFrame> {
     }
 }
 
-fn block_events_segment(
-    line: &str,
+// Keep the class name from this statement, even when it follows a semicolon.
+fn statement_block<'a>(statement: &'a str, first: &str) -> BlockKind<'a> {
+    if let Some(name) = formula_class_name(statement) {
+        BlockKind::Formula(name)
+    } else if matches!(first, "class" | "module" | "def") {
+        BlockKind::LexicalScope
+    } else if let Some(frame) = platform_condition(statement) {
+        BlockKind::Platform(frame)
+    } else {
+        BlockKind::Other
+    }
+}
+
+fn block_events_segment<'a>(
+    line: &'a str,
     start: usize,
     end: usize,
     keywords: &[(usize, BlockKeyword)],
-    events: &mut Vec<BlockEvent>,
+    events: &mut Vec<BlockEvent<'a>>,
 ) {
     let untrimmed = &line[start..end];
     let statement = untrimmed.trim();
@@ -1893,15 +1913,7 @@ fn block_events_segment(
             "class" | "module" | "def" | "if" | "unless" | "case" | "begin"
         )
     {
-        events.push(BlockEvent::Open(if is_formula_class(statement) {
-            BlockKind::Formula
-        } else if matches!(first, "class" | "module" | "def") {
-            BlockKind::LexicalScope
-        } else if let Some(frame) = platform_condition(statement) {
-            BlockKind::Platform(frame)
-        } else {
-            BlockKind::Other
-        }));
+        events.push(BlockEvent::Open(statement_block(statement, first)));
     }
 
     for &(offset, keyword) in keywords {
@@ -1930,12 +1942,12 @@ fn block_events_segment(
     }
 }
 
-fn block_events(
-    line: &str,
+fn block_events<'a>(
+    line: &'a str,
     mut start: usize,
     separators: &[usize],
     keywords: &[(usize, BlockKeyword)],
-) -> Vec<BlockEvent> {
+) -> Vec<BlockEvent<'a>> {
     let mut events = Vec::new();
     let mut kw_idx = 0;
     let body_start = start;
@@ -2326,6 +2338,7 @@ fn extract_slots(
     let mut documented_targets = None;
     let mut lite = false;
     let mut migrate = false;
+    let mut package = None;
     let required_class = live_identity.map(|(class_name, _)| class_name);
     let required_repo = live_identity.map(|(_, repo)| repo);
     let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
@@ -2531,7 +2544,7 @@ fn extract_slots(
                 }
                 BlockEvent::Open(kind) => {
                     let (frame, modeled) = match kind {
-                        BlockKind::Formula => (empty, scope == 0 && brace_depth == 0),
+                        BlockKind::Formula(_) => (empty, scope == 0 && brace_depth == 0),
                         BlockKind::Platform(frame) => (frame, scopes[scope].2 && brace_depth == 0),
                         BlockKind::LexicalScope | BlockKind::Closure(_) | BlockKind::Other => {
                             (empty, false)
@@ -2539,34 +2552,52 @@ fn extract_slots(
                     };
                     scopes.push((scope, frame, modeled));
                     scope = scopes.len() - 1;
-                    if modeled && matches!(kind, BlockKind::Formula) {
-                        let class_name = formula_class_declaration(code).map(|(name, _)| name);
+                    if let (true, BlockKind::Formula(class_name)) = (modeled, kind) {
+                        if !plain_constant(class_name) {
+                            return Err("expected a plain formula class name".to_string());
+                        }
+                        if seen_formula_class {
+                            return Err("multiple formula classes are unsupported".to_string());
+                        }
+                        seen_formula_class = true;
+                        formula_scope = Some(scope);
                         if let Some(expected_class) = required_class {
-                            if class_name != Some(expected_class) {
+                            if class_name != expected_class {
                                 return Err(format!(
                                     "expected 'class {expected_class} < Formula' for live tap formula"
                                 ));
                             }
-                            seen_formula_class = true;
                         }
-                        lite = class_name == Some("BusbarLite");
-                        migrate = class_name == Some("BusbarMigrate");
-                        documented_targets = class_name.and_then(|name| match name {
+                        package = match class_name {
+                            "Busbar" => Some("busbar"),
+                            "BusbarAdmin" => Some("busbar-admin"),
+                            "BusbarLite" => Some("busbar-lite"),
+                            "BusbarMigrate" => Some("busbar-migrate"),
+                            _ => None,
+                        };
+                        lite = package == Some("busbar-lite");
+                        migrate = package == Some("busbar-migrate");
+                        if matches!(package, Some("busbar-lite" | "busbar-migrate")) {
+                            let version =
+                                target_version.ok_or("companion formula requires a version")?;
+                            if compare(&version_tuple(version)?, &["1", "6", "0"]) == Ordering::Less
+                            {
+                                return Err("companions require Busbar 1.6.0 or later".to_string());
+                            }
+                        }
+                        documented_targets = match class_name {
                             "Busbar" | "BusbarLite" | "BusbarMigrate" => Some(&BUSBAR_TARGETS[..]),
                             "BusbarAdmin" => Some(&BUSBAR_TARGETS[..3]),
                             _ => None,
-                        });
+                        };
                         if required_repo.is_none() {
-                            approved_repos = class_name.and_then(|name| match name {
+                            approved_repos = match class_name {
                                 "Busbar" | "BusbarLite" => Some(&BUSBAR_APPROVED_REPOS[..]),
                                 "BusbarMigrate" => Some(&BUSBAR_MIGRATE_APPROVED_REPOS[..]),
                                 "BusbarAdmin" => Some(&BUSBAR_ADMIN_LIVE_REPOS[..]),
                                 _ => None,
-                            });
+                            };
                         }
-                    }
-                    if modeled && matches!(kind, BlockKind::Formula) {
-                        formula_scope = Some(scope);
                     }
                 }
             }
@@ -2622,6 +2653,8 @@ fn extract_slots(
         }
     }
 
+    // Report missing or duplicate targets before a mislabeled archive on that target.
+    let mut archive_mismatch = None;
     for (slot, &scope) in slots.iter().zip(&slot_scopes) {
         let frame = scopes[scope].1;
         if documented_targets.is_none() {
@@ -2661,6 +2694,25 @@ fn extract_slots(
             }
         } else {
             verify_block_binding(&slot.asset, Some(os), Some(arch))?;
+            if let Some(package) = package {
+                let cpu = match arch {
+                    TargetArch::Arm64 => "aarch64",
+                    TargetArch::X86_64 => "x86_64",
+                };
+                let target = match os {
+                    TargetOs::Macos => "apple-darwin",
+                    TargetOs::Linux => "unknown-linux-gnu",
+                };
+                let expected = if package == "busbar-admin" {
+                    let version = target_version.ok_or("admin formula requires a version")?;
+                    format!("{package}-v{version}-{cpu}-{target}.tar.gz")
+                } else {
+                    format!("{package}-{cpu}-{target}.tar.gz")
+                };
+                if slot.asset != expected && archive_mismatch.is_none() {
+                    archive_mismatch = Some(format!("expected {expected}, found {}", slot.asset));
+                }
+            }
         }
         if selected.next().is_some() {
             return Err(format!(
@@ -2693,6 +2745,9 @@ fn extract_slots(
                 "expected exactly one archive for {os:?}/{arch:?}, found {count}"
             ));
         }
+    }
+    if let Some(message) = archive_mismatch {
+        return Err(message);
     }
     Ok(slots)
 }
@@ -5589,6 +5644,282 @@ mod tests {
             ))
         );
         assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn formula_after_semicolon_keeps_its_package_identity() {
+        let source = include_str!("../tests/golden/6c97aa5/after.rb").replace(
+            "class Busbar < Formula",
+            r#"require "json"; class Busbar < Formula"#,
+        );
+        let live = Some(("Busbar", "GetBusbar/busbar"));
+        assert!(extract_slots(&source, Some("1.5.5"), true, live).is_ok());
+        let wrong = source.replace("#{BASE}/busbar-", "#{BASE}/busbar-lite-");
+        assert!(verify_formula(&wrong)
+            .unwrap_err()
+            .contains("expected busbar-aarch64-apple-darwin.tar.gz"));
+    }
+
+    #[test]
+    fn absolute_formula_constants_keep_their_package_identity() {
+        let engine = include_str!("../tests/golden/6c97aa5/after.rb").replace("1.5.5", "1.6.0");
+        let s1 = "1".repeat(64);
+        let s2 = "2".repeat(64);
+        let s3 = "3".repeat(64);
+        let s4 = "4".repeat(64);
+        let canonical_lite = format!(
+            "class BusbarLite < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        let canonical_migrate = format!(
+            "class BusbarMigrate < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar-migrate/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        let admin = include_str!("../../../Formula/busbar-admin.rb").to_owned();
+        for (source, from, to) in [
+            (engine.as_str(), "#{BASE}/busbar-", "#{BASE}/busbar-lite-"),
+            (
+                canonical_lite.as_str(),
+                "#{BASE}/busbar-aarch64-apple-darwin-lite",
+                "#{BASE}/busbar-aarch64-apple-darwin.tar.gz",
+            ),
+            (
+                canonical_migrate.as_str(),
+                "#{BASE}/busbar-migrate-#{version}-",
+                "#{BASE}/busbar-",
+            ),
+            (admin.as_str(), "#{BASE}/busbar-admin-", "#{BASE}/busbar-"),
+        ] {
+            for prefix in ["::", ":: ", "Object::", "Object::\t"] {
+                let absolute = source.replace("class Busbar", &format!("class {prefix}Busbar"));
+                assert!(verify_formula(&absolute).is_ok(), "rejected {prefix}");
+                let wrong = absolute.replace(from, to);
+                assert_ne!(absolute, wrong);
+                assert!(
+                    verify_formula(&wrong).is_err(),
+                    "accepted wrong asset for {prefix}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn object_qualified_formula_keeps_its_release_repository() {
+        let source = include_str!("../tests/golden/6c97aa5/after.rb")
+            .replace("class Busbar", "class Object::Busbar")
+            .replace("GetBusbar/busbar/", "GetBusbar/other/");
+        assert!(verify_formula(&source)
+            .unwrap_err()
+            .contains("approved GitHub release repository"));
+        assert_eq!(
+            formula_class_name("class Other::Busbar < Formula"),
+            Some("Other::Busbar")
+        );
+    }
+
+    #[test]
+    fn formula_class_rejects_unresolved_namespaces_and_expressions() {
+        let engine = include_str!("../tests/golden/6c97aa5/after.rb");
+        for name in [
+            "Root::Busbar",
+            "::Root::Busbar",
+            "Other::Example",
+            "Outer::Inner::Busbar",
+            "Object::Root::Busbar",
+            "::Object::Busbar",
+            "Object::Object::Busbar",
+            "(Object)::Busbar",
+            "((::Object))::Busbar",
+            "root()::Busbar",
+        ] {
+            let source = engine.replace("class Busbar", &format!("Root = Object\nclass {name}"));
+            let wrong_asset = source.replace("#{BASE}/busbar-", "#{BASE}/busbar-lite-");
+            let wrong_repo = source.replace("GetBusbar/busbar/", "GetBusbar/other/");
+            for formula in [&wrong_asset, &wrong_repo, &source] {
+                assert!(verify_formula(formula).is_err(), "accepted {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn staged_formula_rejects_cross_package_archives_even_with_matching_checksums() {
+        let dir = Dir::new("staged-package");
+        let engine = include_str!("../tests/golden/6c97aa5/after.rb");
+        let admin = include_str!("../tests/golden/3673c1f/after.rb")
+            .replace("GetBusbar/busbar-admin/", "GetBusbar/busbar-cli-admin/");
+        for (source, inputs, from, to) in [
+            (
+                engine,
+                include_str!("../tests/golden/6c97aa5/inputs.txt"),
+                "busbar-",
+                "busbar-lite-",
+            ),
+            (
+                engine,
+                include_str!("../tests/golden/6c97aa5/inputs.txt"),
+                "busbar-",
+                "busbar-migrate-",
+            ),
+            (
+                admin.as_str(),
+                include_str!("../tests/golden/3673c1f/inputs.txt"),
+                "busbar-admin-v",
+                "busbar-other-v",
+            ),
+        ] {
+            let (version, sums) = inputs.split_once('\n').unwrap();
+            let wrong = source.replace(&format!("#{{BASE}}/{from}"), &format!("#{{BASE}}/{to}"));
+            assert_ne!(source, wrong);
+            fs::write(dir.0.join("SHA256SUMS"), sums.replace(from, to)).unwrap();
+            let tag = format!("--release-tag=v{version}");
+            let path = dir.0.join("staged.rb");
+            for mode in ["--check-shas", "--version"] {
+                let mut args = vec!["staged.rb", "--checksums", "SHA256SUMS", &tag, mode];
+                let input = if mode == "--check-shas" {
+                    args.push("--expected-version");
+                    wrong.clone()
+                } else {
+                    wrong.replace(version, "0.1.0")
+                };
+                args.push(version);
+                fs::write(&path, &input).unwrap();
+                let error = run_in_os(&dir.0, &args).unwrap_err();
+                assert!(
+                    matches!(error, Failure::Error(message) if message.contains("expected busbar"))
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), input);
+            }
+        }
+    }
+
+    #[test]
+    fn second_formula_cannot_reset_staged_package_checks() {
+        let source = include_str!("../tests/golden/6c97aa5/after.rb")
+            .replace("class Busbar <", "class BusbarLite <")
+            .replace("1.5.5", "1.6.0");
+        let staged = format!("{source}\nclass Other < Formula\nend\n");
+        assert!(verify_formula(&staged)
+            .unwrap_err()
+            .contains("multiple formula classes"));
+    }
+
+    #[test]
+    fn companion_archives_match_the_package_and_first_release() {
+        let source = include_str!("../../../Formula/busbar.rb");
+        let version = formula_version(source).unwrap().unwrap();
+        let s1 = "1".repeat(64);
+        let s2 = "2".repeat(64);
+        let s3 = "3".repeat(64);
+        let s4 = "4".repeat(64);
+        let canonical_lite = format!(
+            "class BusbarLite < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64-apple-darwin-lite\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-aarch64\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-x86_64\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        let canonical_migrate = format!(
+            "class BusbarMigrate < Formula\n\
+             \x20 version \"1.6.0\"\n\
+             \x20 BASE = \"https://getbusbar.com/download/busbar-migrate/v#{{version}}\".freeze\n\
+             \x20 on_macos do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s1}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-apple-darwin.tar.gz\"\n\
+             \x20     sha256 \"{s2}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             \x20 on_linux do\n\
+             \x20   on_arm do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-aarch64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s3}\"\n\
+             \x20   end\n\
+             \x20   on_intel do\n\
+             \x20     url \"#{{BASE}}/busbar-migrate-#{{version}}-x86_64-unknown-linux-gnu.tar.gz\"\n\
+             \x20     sha256 \"{s4}\"\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
+        for (class, companion) in [
+            ("BusbarLite", canonical_lite),
+            ("BusbarMigrate", canonical_migrate),
+        ] {
+            let default_assets = source
+                .replace("class Busbar <", &format!("class {class} <"))
+                .replace(version, "1.6.0");
+            assert!(verify_formula(&companion).is_ok());
+            assert!(verify_formula(&default_assets).is_err());
+            assert!(verify_formula(&companion.replace("1.6.0", "1.5.9"))
+                .unwrap_err()
+                .contains("companions require Busbar 1.6.0 or later"));
+        }
     }
 
     #[test]

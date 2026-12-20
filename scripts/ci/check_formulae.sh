@@ -85,6 +85,19 @@ EOF
   bumps=$(grep_allow_no_match -Fc 'bump.yml' "$f")
   [ "$bumps" -eq 0 ] || err "$f: references bump.yml"
 done
+# Match the renderer: each engine package ships distinct release assets.
+# engine_files is a fixed list of repository paths without spaces.
+awk '
+  { sub(/\r$/, "") }
+  $1 == "sha256" {
+    if ($2 in owner && owner[$2] != FILENAME) {
+      print "duplicate sha256 across engine formulae: " owner[$2] " and " FILENAME
+      bad = 1
+    }
+    owner[$2] = FILENAME
+  }
+  END { exit bad }
+' $engine_files >&2 || err "engine release checksum comparison failed"
 case "$engine_version" in
   0.*|1.[0-5].*) [ "$engine_files" = Formula/busbar.rb ] || err "companions require Busbar 1.6.0 or later" ;;
 esac

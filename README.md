@@ -99,14 +99,14 @@ gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar
 
 ## Maintaining the formulae
 
-The publisher currently writes only `Formula/busbar.rb`. To stage a 1.6+ release, pass the stable tag, the cosign-verified manifest, the SHA-256 of that manifest from the verified owner-signed release handoff, and a new staging directory. Never derive the approval digest from an untrusted download.
+The checked-in engine formula is `Formula/busbar.rb`. Lite and Migrate require version 1.6.0 or later. To stage a 1.6+ release, pass the stable tag, the cosign-verified manifest, the SHA-256 of that manifest from the verified owner-signed release handoff, and a new staging directory. Never derive the approval digest from an untrusted download.
 
 ```sh
 ruby scripts/render-release.rb --migrate-sums "$MIGRATE_SUMS" --migrate-digest "$MIGRATE_APPROVED_DIGEST" \
   "$TAG" "$SUMS" "$APPROVED_DIGEST" "$STAGE"
 ```
 
-By default the renderer requires all three packages. Append explicit package names, for example `busbar busbar-lite`, to stage only those packages. `busbar` requires all four `busbar-<target>.tar.gz` archives. `busbar-lite` requires all four canonical raw Lite binaries (`busbar-aarch64-apple-darwin-lite` and `busbar-x86_64-apple-darwin-lite` on macOS, plus `busbar-aarch64` and `busbar-x86_64` on Linux); the formula selects by OS and CPU and installs the file as `busbar-lite`. Standalone `busbar-migrate` requires `--migrate-sums` and `--migrate-digest` and uses `https://getbusbar.com/download/busbar-migrate/v<version>/busbar-migrate-<version>-<target>.tar.gz` verified against its own `SHA256SUMS` and `busbar-migrate-<version>.cdx.json` SBOM. A missing asset, missing SBOM, or unapproved manifest fails closed. The versioned SBOM binds the unversioned filenames to the tag.
+By default the renderer requires all three packages. Append explicit package names, for example `busbar busbar-lite`, to stage only those packages. `busbar` requires all four `busbar-<target>.tar.gz` archives. `busbar-lite` requires all four canonical raw Lite binaries (`busbar-aarch64-apple-darwin-lite` and `busbar-x86_64-apple-darwin-lite` on macOS, plus `busbar-aarch64` and `busbar-x86_64` on Linux); the formula selects by OS and CPU and installs the file as `busbar-lite`. Standalone `busbar-migrate` requires `--migrate-sums` and `--migrate-digest` and uses `https://getbusbar.com/download/busbar-migrate/v<version>/busbar-migrate-<version>-<target>.tar.gz` verified against its own `SHA256SUMS` and `busbar-migrate-<version>.cdx.json` SBOM. A missing asset, missing SBOM, or unapproved manifest fails closed. Each engine archive or raw binary must have a distinct digest across all staged formulae. The versioned SBOM binds the unversioned filenames to the tag.
 
 Promote the staged `.rb` files together to `Formula/`, keeping `busbar-admin.rb` separate. Run the release verification below before publishing. Each installed formula also checks its command's version with `brew test`.
 
@@ -134,7 +134,7 @@ set-shas FORMULA --check-version VERSION
   - Use `--version VERSION` to move the formula to a new release and update its checksums in the same run.
 - **Release tag:** pass the tag of the release that supplied the verified checksums as `--release-tag vVERSION`. It must exactly match the target formula version with a leading `v`.
   - Updates and checksum verification require this flag if any archive filename lacks the target version as a delimited token. The gateway's `busbar-aarch64-apple-darwin.tar.gz` is one example.
-  - Admin archives include the version in their filenames, so the flag is optional for them and is checked when supplied.
+  - Admin archives include the version in their filenames, so the flag is optional for direct `set-shas` invocations. The release verification script requires all three admin variables together.
 
 ### Release verification
 

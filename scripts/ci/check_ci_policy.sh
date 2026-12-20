@@ -1,8 +1,12 @@
 #!/bin/sh
 # Check policy keys in the block mappings and flow collections used by GitLab CI.
 set -eu
-file=${1:-.gitlab-ci.yml}
-awk -v file="$file" '
+if [ "$#" -gt 1 ] || [ -z "${1-.gitlab-ci.yml}" ]; then
+    echo "usage: $0 [ci-file]" >&2
+    exit 2
+fi
+file=${1-.gitlab-ci.yml}
+awk -v file="$file" -v bom="$(printf '\357\273\277')" '
 function trim(s) {
     sub(/^[[:space:]]+/, "", s)
     sub(/[[:space:]]+$/, "", s)
@@ -226,7 +230,7 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
             if (in_flow && list_flow) fail("incomplete flow tags")
         } else if (value == "" && !in_flow) {
             tag_indent = indent
-            block_tags = 0
+            tag_item_indent = -1
         }
         else fail("tags must be a flow list or block list")
     } else if (value ~ /^[|>][0-9+-]*$/ && !in_flow) {
@@ -396,6 +400,7 @@ BEGIN {
     block_role[0] = "root"
 }
 {
+    if (FNR == 1 && index($0, bom) == 1) $0 = substr($0, length(bom) + 1)
     if (scalar_quote != "") {
         if (quoted(scalar_quote $0)) scalar_quote = ""
         next
@@ -467,9 +472,15 @@ BEGIN {
         fail("missing timeout value")
         timeout_indent = -1
     }
+    # A plain block-list tag can fold any number of deeper lines into
+    # the same scalar. Check each before interpreting it as YAML syntax.
+    if (tag_indent >= 0 && tag_item_indent >= 0 && indent > tag_item_indent) {
+        tag(s)
+        next
+    }
     if (tag_indent >= 0 && indent >= tag_indent && s ~ /^-([[:space:]]|$)/) {
         tag_item(substr(s,2))
-        block_tags = 1
+        tag_item_indent = indent
         next
     }
     if (tag_indent >= 0 && indent > tag_indent) {
@@ -481,7 +492,7 @@ BEGIN {
             next
         }
     }
-    if (tag_indent >= 0 && !block_tags) fail("tags must be a flow list or block list")
+    if (tag_indent >= 0 && tag_item_indent < 0) fail("tags must be a flow list or block list")
     tag_indent = -1
     if (s ~ /^-([[:space:]]+|$)/) {
         while (block_depth && block_key_indent[block_depth] > indent) block_depth--
@@ -516,7 +527,7 @@ END {
     if (list_flow) fail("unterminated flow " list_role)
     if (flow_level) fail("unterminated flow mapping")
     if (scalar_quote != "") fail("unterminated quoted scalar")
-    if (tag_indent >= 0 && !block_tags) fail("missing tags list")
+    if (tag_indent >= 0 && tag_item_indent < 0) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")
     if (extends_indent >= 0 && !parent_count[job]) fail("missing extends value")
     for (job in jobs) resolve(job)

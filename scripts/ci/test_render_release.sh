@@ -146,6 +146,19 @@ reject() {
     exit 1
   fi
 }
+# Distinct packages must not reuse the same release artifact digest.
+cp "$tmp/Formula/busbar-lite.rb" "$tmp/lite-original"
+digest=$(awk '/sha256 / { print $2; exit }' "$tmp/Formula/busbar.rb")
+awk -v digest="$digest" '/sha256 / && !changed { $2 = digest; changed = 1 } { print }' \
+  "$tmp/lite-original" > "$tmp/Formula/busbar-lite.rb"
+reject "duplicate sha256 across engine formulae"
+sed 's/9.8.7/1.5.9/' "$tmp/lite-original" > "$tmp/Formula/busbar-lite.rb"
+if ruby "$repo/scripts/ci/check_formula_bindings.rb" "$tmp/Formula/busbar-lite.rb" GetBusbar/busbar > "$tmp/log" 2>&1 ||
+    ! grep -Fq 'companions require Busbar 1.6.0 or later' "$tmp/log"; then
+  echo "FAIL: standalone binding check did not diagnose a pre-1.6 companion" >&2
+  exit 1
+fi
+mv "$tmp/lite-original" "$tmp/Formula/busbar-lite.rb"
 
 check
 if [ -n "${SET_SHAS_BIN:-}" ]; then
