@@ -300,6 +300,18 @@ fn gateway_bump_and_verification_require_the_manifest_release_tag() {
 }
 
 #[test]
+fn rendered_release_packages_pass_set_shas() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let status = Command::new("sh")
+        .arg("scripts/ci/test_render_release.sh")
+        .current_dir(repo)
+        .env("SET_SHAS_BIN", env!("CARGO_BIN_EXE_set-shas"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn formula_check_script_propagates_release_checksum_failures() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scratch = Scratch::new("formula-check-script");
@@ -320,8 +332,16 @@ fn formula_check_script_propagates_release_checksum_failures() {
     let paths = std::iter::once(binary_dir.to_path_buf()).chain(env::split_paths(&inherited_path));
     check.env("PATH", env::join_paths(paths).unwrap());
 
-    for (binary, prefix) in [("busbar", "BUSBAR"), ("busbar-admin", "BUSBAR_ADMIN")] {
+    for (binary, prefix) in [
+        ("busbar", "BUSBAR"),
+        ("busbar-lite", "BUSBAR"),
+        ("busbar-migrate", "BUSBAR"),
+        ("busbar-admin", "BUSBAR_ADMIN"),
+    ] {
         let file = format!("Formula/{binary}.rb");
+        if matches!(binary, "busbar-lite" | "busbar-migrate") && !repo.join(&file).exists() {
+            continue;
+        }
         fs::copy(repo.join(&file), work.join(&file)).unwrap();
         let source = fs::read_to_string(work.join(&file)).unwrap();
         let version = formula_version(&source).unwrap().unwrap();
@@ -336,8 +356,15 @@ fn formula_check_script_propagates_release_checksum_failures() {
             .zip(assets)
             .map(|(digest, asset)| format!("{digest}  {asset}\n"))
             .collect();
-        let manifest_file = format!("{binary}.sums");
-        fs::write(work.join(&manifest_file), manifest).unwrap();
+        let manifest_file = if prefix == "BUSBAR" {
+            "busbar.sums"
+        } else {
+            "busbar-admin.sums"
+        };
+        let path = work.join(manifest_file);
+        let mut entries = fs::read_to_string(&path).unwrap_or_default();
+        entries.push_str(&manifest);
+        fs::write(path, entries).unwrap();
         check
             .env(format!("{prefix}_SHA256SUMS"), manifest_file)
             .env(format!("{prefix}_EXPECTED_VERSION"), version)

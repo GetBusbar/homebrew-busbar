@@ -156,7 +156,13 @@ def archive(args, version)
   match[1]
 end
 
-def verify_archive(asset, os, arch)
+def verify_archive(asset, os, arch, raw_lite)
+  if raw_lite
+    expected = arch == :arm64 ? "busbar-aarch64" : "busbar-x86_64"
+    raise "incorrect Linux Lite binary #{asset}" unless os == :linux && asset == expected
+
+    return
+  end
   tokens = asset.downcase.split(/[._-]/)
   systems = []
   systems << :macos unless (tokens & %w[darwin macos osx]).empty?
@@ -186,7 +192,7 @@ def platform_scope(node)
   [platform, checked_body(node.dig(2, 2), "platform block")] if platform
 end
 
-def verify_scope(statements, version, assets, validated_urls, validated_shas, targets, supported)
+def verify_scope(statements, version, assets, validated_urls, validated_shas, targets, supported, raw_lite)
   pending = nil
   statements.each do |node|
     next if node == [:void_stmt]
@@ -196,7 +202,7 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, ta
 
       platform, body = child
       verify_scope(body, version, assets, validated_urls, validated_shas,
-                   selected_targets(targets, platform), supported)
+                   selected_targets(targets, platform), supported, raw_lite)
       next
     end
     raise "possible exit in formula scope" if may_exit?(node)
@@ -217,7 +223,7 @@ def verify_scope(statements, version, assets, validated_urls, validated_shas, ta
       end
       raise "archive #{pending} has no active platform target" if targets.empty?
 
-      targets.each { |os, arch| verify_archive(pending, os, arch) }
+      targets.each { |os, arch| verify_archive(pending, os, arch, raw_lite) }
       assets[pending] = targets
       validated_shas << node
       pending = nil
@@ -470,7 +476,15 @@ def checked_body(body, label)
   body[1]
 end
 
-def verify_install(statements, binary)
+def verify_install(statements, binary, raw_lite)
+  if raw_lite
+    install = 'bin.install (Hardware::CPU.arm? ? "busbar-aarch64" : "busbar-x86_64") => "busbar-lite"'
+    unless without_token_positions(install_body(statements)) == without_token_positions(Ripper.sexp(install)[1])
+      raise "expected architecture-specific busbar-lite install"
+    end
+
+    return
+  end
   valid = reachable_statement?(install_body(statements), "bin.install") do |node|
     next false unless node.is_a?(Array) && node[0] == :command_call && node.dig(1, 0) == :vcall &&
                       node.dig(1, 1, 1) == "bin" && node.dig(2, 1) == "." &&
@@ -599,8 +613,9 @@ def verify_prebuilt_test(statements, binary)
   tests = test_blocks(statements)
   raise "expected exactly one class-level test block" unless tests.length == 1
 
+  banner = binary == "busbar-lite" ? "busbar" : binary
   assertion = %q{assert_match(/\A%s #{Regexp.escape(version.to_s)}(?=\s|\z)/, %s)}
-  expected = without_token_positions(Ripper.sexp(assertion % [binary, version_shell_output(binary)]).dig(1, 0))
+  expected = without_token_positions(Ripper.sexp(assertion % [banner, version_shell_output(binary)]).dig(1, 0))
   valid = reachable_statement?(test_body(tests.first), "version assert_match") do |node|
     without_token_positions(node) == expected
   end
@@ -692,19 +707,21 @@ begin
     verify_single_line_dependency(node, source_lines) if release_repo
     dependencies[node.object_id] = requirements if requirements && !requirements.empty?
   end
+  raw_lite = binary == "busbar-lite" && statements.any? { |node| dependencies[node.object_id] == [[:linux, nil]] }
+  supported = targets.drop(2) if raw_lite
   version, version_index = verify_version(statements, release_repo, source, source_lines)
   excluded = []
   verify_platform_dependencies(statements, dependencies, targets, supported, excluded)
   verify_dependency_coverage(dependencies)
   # The source formula has a single source tarball and builds on the host.
   if release_repo
-    verify_install(statements, binary)
+    verify_install(statements, binary, raw_lite)
     verify_prebuilt_test(statements, binary)
     verify_base(statements, tree, version_index, release_repo)
     assets = {}
     validated_urls = []
     validated_shas = []
-    verify_scope(statements, version, assets, validated_urls, validated_shas, targets - excluded, supported)
+    verify_scope(statements, version, assets, validated_urls, validated_shas, targets - excluded, supported, raw_lite)
     unless declarations(tree, "url").map(&:object_id).sort == validated_urls.map(&:object_id).sort
       raise "unvalidated url declarations outside modeled platform blocks"
     end
@@ -713,10 +730,12 @@ begin
     end
 
     expected = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu]
-    expected << "aarch64-unknown-linux-gnu" if binary == "busbar"
+    expected << "aarch64-unknown-linux-gnu" unless binary == "busbar-admin"
     stem = binary == "busbar-admin" ? "#{binary}-v#{version}" : binary
     expected = expected.map { |target| "#{stem}-#{target}.tar.gz" }
+    expected = %w[busbar-aarch64 busbar-x86_64] if raw_lite
     raise "incorrect platform archive set" unless assets.keys.sort == expected.sort && assets.values.flatten(1).sort == supported.sort
+    puts version
   else
     verify_source_archive(statements, tree, version)
     verify_source_head(statements, tree)

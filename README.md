@@ -1,85 +1,113 @@
-# homebrew-busbar
+# Busbar for Homebrew
 
-Homebrew tap for [Busbar](https://github.com/GetBusbar/busbar), the single-binary LLM gateway. It installs the prebuilt `busbar` gateway binary and the `busbar-admin` admin CLI on macOS and Linux.
+Use this tap to install [Busbar](https://github.com/GetBusbar/busbar) on macOS or Linux. **The tap currently pins Busbar 1.5.5.** The 1.6.0 commands below apply once the corresponding signed assets and formulae are published. Check availability with `brew search GetBusbar/busbar/`.
 
-| | |
+| Formula | What to choose |
 | --- | --- |
-| **Kind** | Homebrew tap (public distribution tool) |
-| **Formulae** | `busbar`, `busbar-admin` |
-| **Busbar** | 1.5.5 (1.6.0 on release) |
-| **License** | Apache-2.0 |
-| **Links** | [Busbar](https://github.com/GetBusbar/busbar) · [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) · [Security](SECURITY.md) |
+| [`busbar`](Formula/busbar.rb) (`default`) | The all-in-one gateway with bundled plugins, about 40 MB. Recommended for 99% of users. |
+| `busbar-lite` (`lite`) | The minimal engine, about 25 MB. Supply individual signed plugins in `plugins/`. |
+| `busbar-migrate` | A standalone tool to migrate a 1.5.5 configuration to 1.6.0 or restore the original. |
+| [`busbar-admin`](Formula/busbar-admin.rb) | Separately versioned [admin CLI](https://github.com/GetBusbar/busbar-cli-admin/releases) for info, keys, hooks and configuration. |
+
+The default gateway supports Apple Silicon and Intel Macs, plus arm64 and x86_64 Linux. The current Lite release layout covers Linux arm64 and x86_64. macOS Lite and standalone Migrate require their own published archives. The admin CLI supports both Mac architectures and x86_64 Linux.
 
 ## Install
 
 ```sh
 brew tap GetBusbar/busbar
-brew trust GetBusbar/busbar   # Homebrew 6+ requires trusting a third-party tap once
+brew trust GetBusbar/busbar   # Homebrew 6 and newer only
 brew install busbar
-
 busbar --version
 ```
 
-> On Homebrew 6 and newer, you must trust a third-party tap once before its formulae will load (`brew trust GetBusbar/busbar`). Older Homebrew versions skip this step.
+The default build includes the standard plugins. For the optional admin CLI, run `brew install busbar-admin`.
 
-## Formulae
+## Run Lite with individual plugins
 
-| Formula | Installs | Source | Platforms |
-| --- | --- | --- | --- |
-| [`busbar`](Formula/busbar.rb) | `busbar` gateway binary | [GetBusbar/busbar releases](https://github.com/GetBusbar/busbar/releases) | macOS (Apple Silicon, Intel), Linux (arm64, x86_64) |
-| [`busbar-admin`](Formula/busbar-admin.rb) | `busbar-admin` CLI for the gateway admin API (info, keys, hooks, config) | [GetBusbar/busbar-cli-admin releases](https://github.com/GetBusbar/busbar-cli-admin/releases) | macOS (Apple Silicon, Intel), Linux x86_64 |
-
-Both formulae install prebuilt release archives. Each archive is pinned by SHA-256 to its OS and architecture block in the formula. `brew test` checks that the installed binary reports the formula's version.
-
-The `busbar` formula installs the default Busbar distribution. Signed drop-in plugins that are not linked into the default binary are distributed and loaded separately. See the [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
-
-### busbar-admin
+From the working directory you will use to run the gateway, create the plugin directory and install Lite when available.
 
 ```sh
-brew install busbar-admin
+brew install busbar-lite
+busbar-lite --version
+mkdir -p plugins
 ```
 
-There is no Linux arm64 build of `busbar-admin`.
+Lite reports `busbar` on the first version line and `linked=0` on the distribution line. Download the signed plugin tarballs for your OS, architecture and engine version. Include the planes and transports your configuration uses. Place each `.tar.gz` in `plugins/` **without unpacking it**. Keep the directory outside Homebrew's Cellar.
 
-## Verifying provenance
+Merge this block into `config.yaml`. A relative `dir` is resolved from the gateway's working directory. Use an absolute path if your service starts elsewhere.
 
-For Busbar 1.6.0+ releases, you can verify a release archive with GitHub's build attestation (using GitHub's trust root rather than files on the release page), or download `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and `busbar.pub` from the release page, compare `busbar.pub`'s SHA-256 fingerprint against the key fingerprint published on `getbusbar.com`, verify the signed `SHA256SUMS` bundle with `cosign`, and compare Homebrew's cached archive against the matching entry in `SHA256SUMS`:
-
-```sh
-# Option 1: GitHub build attestation
-brew fetch GetBusbar/busbar/busbar
-gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar/busbar
-
-# Option 2: cosign verification (after confirming busbar.pub's SHA-256 fingerprint on getbusbar.com)
-brew fetch GetBusbar/busbar/busbar &&
-cosign verify-blob --key busbar.pub --bundle SHA256SUMS.sigstore.json SHA256SUMS &&
-archive="$(brew --cache GetBusbar/busbar/busbar)" &&
-actual="$(shasum -a 256 "$archive" | awk '{print $1}')" &&
-[ "${#actual}" -eq 64 ] && grep -E "^$actual " SHA256SUMS
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
 ```
 
-For the 1.5.5 release currently pinned in the tap, you can verify its GitHub build attestation:
-
 ```sh
-brew fetch GetBusbar/busbar/busbar
-gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar/busbar
+busbar-lite --list-plugins --config ./config.yaml
+busbar-lite --validate --config ./config.yaml
+busbar-lite --config ./config.yaml
 ```
 
-Checks cover the downloaded release archive, not the extracted executable. These commands verify the version that the tap currently selects.
+Keep signature checks enabled. Restart after changing the plugin set. See the [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) for trust settings and configuration.
 
-## Upgrading
+## Upgrading from 1.5.5
+
+Read the [upgrade guide](https://github.com/GetBusbar/busbar/blob/main/docs/migration-1.6.md). Stop all 1.5.5 processes and back up the configuration directory and store. Once the packages are available, run the standalone tool against the actual configuration file before starting 1.6.0.
 
 ```sh
-brew update && brew upgrade busbar
-# if busbar-admin is installed:
+brew update
+brew install busbar-migrate
+busbar-migrate --version
+busbar-migrate ./config.yaml
+brew upgrade busbar
+busbar --validate --config ./config.yaml
+```
+
+The migrator edits the file in place. Keep the recovery key and `config.yaml.1.5.5` together. To roll back the configuration, stop the gateway and run `busbar-migrate --restore ./config.yaml`. Follow the upgrade guide for store recovery and restarting the old gateway.
+
+For routine updates, run `brew update` and upgrade only the formulae you installed.
+
+```sh
+brew upgrade busbar-lite
+brew upgrade busbar-migrate
 brew upgrade busbar-admin
 ```
 
-### From Busbar 1.5.5
+## Verifying provenance
 
-Once Busbar 1.6.0 is published to the tap (currently serving 1.5.5), update the tap and upgrade the `busbar` formula as shown above. Before restarting the gateway on 1.6.0, read the 1.6.0 upgrade notes in the [Busbar repository](https://github.com/GetBusbar/busbar).
+Homebrew checks the SHA-256 of the download for your OS and architecture. For 1.6.0 and later, follow [Verify it yourself](https://getbusbar.com/docs/deploy/binary/#verify-it-yourself) to authenticate the release key and verify the signed `SHA256SUMS` with cosign, including its timestamp. Compare the cached download against the entry for the **exact filename** in the formula. For the default Linux x86_64 archive, use the following commands after confirming the key fingerprint for this release.
+
+```sh
+formula=GetBusbar/busbar/busbar
+asset=busbar-x86_64-unknown-linux-gnu.tar.gz
+cosign verify-blob --key busbar.pub --trusted-root busbar-trusted-root.json \
+  --use-signed-timestamps --insecure-ignore-tlog=true \
+  --bundle SHA256SUMS.sigstore.json SHA256SUMS &&
+brew fetch "$formula" &&
+archive="$(brew --cache "$formula")" &&
+actual="$(shasum -a 256 "$archive" | awk '{print $1}')" &&
+[ "${#actual}" -eq 64 ] &&
+awk -v name="$asset" -v sha="$actual" '$2 == name {count++; ok = ($1 == sha)} END {exit !(count == 1 && ok)}' SHA256SUMS
+```
+
+For GitHub release archives with a build attestation, including the currently pinned 1.5.5 release, you can also verify the archive using GitHub’s trust root.
+
+```sh
+brew fetch GetBusbar/busbar/busbar
+gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar/busbar
+```
 
 ## Maintaining the formulae
+
+The publisher currently writes only `Formula/busbar.rb`. To stage a 1.6+ release, pass the stable tag, the cosign-verified manifest, the SHA-256 of that manifest from the verified owner-signed release handoff, and a new staging directory. Never derive the approval digest from an untrusted download.
+
+```sh
+ruby scripts/render-release.rb "$TAG" "$SUMS" "$APPROVED_DIGEST" "$STAGE"
+```
+
+By default the renderer requires all three packages. Append explicit package names, for example `busbar busbar-lite`, to stage only those packages. The current Linux Lite files are `busbar-aarch64` and `busbar-x86_64`. The formula selects by CPU and installs the file as `busbar-lite`. For archive releases, each package requires the four `<package>-<target>.tar.gz` entries, each containing its namesake binary. A partial archive set fails. The versioned SBOM binds the unversioned filenames to the tag.
+
+Promote the staged `.rb` files together to `Formula/`, keeping `busbar-admin.rb` separate. Run the release verification below before publishing. Each installed formula also checks its command's version with `brew test`.
 
 Version and checksum updates must refer to approved release artifacts. They are applied with `set-shas`, a std-only Rust tool in [`tools/ci-checks`](tools/ci-checks/Cargo.toml):
 
@@ -113,7 +141,7 @@ To verify a release with `scripts/ci/check_formulae.sh`, set all three variables
 
 | Formula | Manifest path | Expected formula version | Verified release tag |
 | --- | --- | --- | --- |
-| `busbar` | `BUSBAR_SHA256SUMS` | `BUSBAR_EXPECTED_VERSION` | `BUSBAR_RELEASE_TAG` |
+| `busbar`, `busbar-lite` and `busbar-migrate` when present | `BUSBAR_SHA256SUMS` | `BUSBAR_EXPECTED_VERSION` | `BUSBAR_RELEASE_TAG` |
 | `busbar-admin` | `BUSBAR_ADMIN_SHA256SUMS` | `BUSBAR_ADMIN_EXPECTED_VERSION` | `BUSBAR_ADMIN_RELEASE_TAG` |
 
 ### Concurrency and crash recovery
@@ -151,6 +179,10 @@ brew test GetBusbar/busbar/busbar
 ```
 
 The formula proposed for Homebrew core is in [`core-submission/`](core-submission/README.md).
+
+## Security
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 

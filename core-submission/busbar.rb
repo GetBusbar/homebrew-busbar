@@ -1,5 +1,5 @@
 class Busbar < Formula
-  desc "Single-binary LLM gateway — one API in front of every model and provider"
+  desc "Single-binary LLM gateway for multiple models and providers"
   homepage "https://getbusbar.com"
   url "https://github.com/GetBusbar/busbar/archive/refs/tags/v1.5.5.tar.gz"
   sha256 "6499fbc31dc7b6830794655f59e86e119c0a627f4c3e6a56c3e75962eab2c480"
