@@ -9,7 +9,7 @@ Use this tap to install [Busbar](https://github.com/GetBusbar/busbar) on macOS o
 | `busbar-migrate` | A standalone tool to migrate a 1.5.5 configuration to 1.6.0 or restore the original. |
 | [`busbar-admin`](Formula/busbar-admin.rb) | Separately versioned [admin CLI](https://github.com/GetBusbar/busbar-cli-admin/releases) for info, keys, hooks and configuration. |
 
-The default gateway supports Apple Silicon and Intel Macs, plus arm64 and x86_64 Linux. The current Lite release layout covers Linux arm64 and x86_64. macOS Lite and standalone Migrate require their own published archives. The admin CLI supports both Mac architectures and x86_64 Linux.
+The default gateway and Lite support Apple Silicon and Intel Macs, plus arm64 and x86_64 Linux. Standalone `busbar-migrate` ships from its own tool release (`https://getbusbar.com/download/busbar-migrate/v<version>/`). The admin CLI supports both Mac architectures and x86_64 Linux.
 
 ## Install
 
@@ -102,10 +102,11 @@ gh attestation verify "$(brew --cache GetBusbar/busbar/busbar)" --repo GetBusbar
 The publisher currently writes only `Formula/busbar.rb`. To stage a 1.6+ release, pass the stable tag, the cosign-verified manifest, the SHA-256 of that manifest from the verified owner-signed release handoff, and a new staging directory. Never derive the approval digest from an untrusted download.
 
 ```sh
-ruby scripts/render-release.rb "$TAG" "$SUMS" "$APPROVED_DIGEST" "$STAGE"
+ruby scripts/render-release.rb --migrate-sums "$MIGRATE_SUMS" --migrate-digest "$MIGRATE_APPROVED_DIGEST" \
+  "$TAG" "$SUMS" "$APPROVED_DIGEST" "$STAGE"
 ```
 
-By default the renderer requires all three packages. Append explicit package names, for example `busbar busbar-lite`, to stage only those packages. The current Linux Lite files are `busbar-aarch64` and `busbar-x86_64`. The formula selects by CPU and installs the file as `busbar-lite`. For archive releases, each package requires the four `<package>-<target>.tar.gz` entries, each containing its namesake binary. A partial archive set fails. The versioned SBOM binds the unversioned filenames to the tag.
+By default the renderer requires all three packages. Append explicit package names, for example `busbar busbar-lite`, to stage only those packages. The canonical raw Lite files are `busbar-aarch64-apple-darwin-lite` and `busbar-x86_64-apple-darwin-lite` on macOS and `busbar-aarch64` and `busbar-x86_64` on Linux; the formula selects by OS and CPU and installs the file as `busbar-lite` (when only the two Linux Lite binaries are present, the formula is Linux-only). Standalone `busbar-migrate` uses `https://getbusbar.com/download/busbar-migrate/v<version>/busbar-migrate-<version>-<target>.tar.gz` verified against its own `SHA256SUMS` and `busbar-migrate-<version>.cdx.json` SBOM. For archive releases, each package requires all four `<package>-<target>.tar.gz` entries, each containing its namesake binary. A partial set fails. The versioned SBOM binds the unversioned filenames to the tag.
 
 Promote the staged `.rb` files together to `Formula/`, keeping `busbar-admin.rb` separate. Run the release verification below before publishing. Each installed formula also checks its command's version with `brew test`.
 
@@ -141,7 +142,8 @@ To verify a release with `scripts/ci/check_formulae.sh`, set all three variables
 
 | Formula | Manifest path | Expected formula version | Verified release tag |
 | --- | --- | --- | --- |
-| `busbar`, `busbar-lite` and `busbar-migrate` when present | `BUSBAR_SHA256SUMS` | `BUSBAR_EXPECTED_VERSION` | `BUSBAR_RELEASE_TAG` |
+| `busbar` and `busbar-lite` when present | `BUSBAR_SHA256SUMS` | `BUSBAR_EXPECTED_VERSION` | `BUSBAR_RELEASE_TAG` |
+| `busbar-migrate` (standalone tool release) | `BUSBAR_MIGRATE_SHA256SUMS` | `BUSBAR_MIGRATE_EXPECTED_VERSION` | `BUSBAR_MIGRATE_RELEASE_TAG` |
 | `busbar-admin` | `BUSBAR_ADMIN_SHA256SUMS` | `BUSBAR_ADMIN_EXPECTED_VERSION` | `BUSBAR_ADMIN_RELEASE_TAG` |
 
 ### Concurrency and crash recovery

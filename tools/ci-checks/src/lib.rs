@@ -2110,6 +2110,9 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
     if trimmed == "\"https://getbusbar.com/download/busbar/v#{version}\"" {
         return Some("GetBusbar/busbar");
     }
+    if trimmed == "\"https://getbusbar.com/download/busbar-migrate/v#{version}\"" {
+        return Some("GetBusbar/busbar-migrate");
+    }
     let repo = trimmed
         .strip_prefix("\"https://github.com/")
         .and_then(|url| url.strip_suffix("/releases/download/v#{version}\""))?;
@@ -2128,6 +2131,8 @@ fn versioned_release_base_repo(value: &str) -> Option<&str> {
 fn approved_release_sources(expected_repos: &[&str]) -> String {
     if expected_repos == ["GetBusbar/busbar"] {
         "GetBusbar/busbar or https://getbusbar.com/download/busbar/v#{version}".to_string()
+    } else if expected_repos == ["GetBusbar/busbar-migrate", "GetBusbar/busbar"] {
+        "https://getbusbar.com/download/busbar-migrate/v#{version} or https://getbusbar.com/download/busbar/v#{version}".to_string()
     } else {
         expected_repos.join(" or ")
     }
@@ -2140,10 +2145,14 @@ fn approved_release_url(raw_url: &str, expected_repos: &[&str]) -> bool {
             .and_then(|rest| rest.strip_prefix(repo))
             .and_then(|rest| rest.strip_prefix("/releases/download/v#{version}/"))
             .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
-        let download_ok = *repo == "GetBusbar/busbar"
+        let download_ok = (*repo == "GetBusbar/busbar"
             && raw_url
                 .strip_prefix("https://getbusbar.com/download/busbar/v#{version}/")
-                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'));
+                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/')))
+            || (*repo == "GetBusbar/busbar-migrate"
+                && raw_url
+                    .strip_prefix("https://getbusbar.com/download/busbar-migrate/v#{version}/")
+                    .is_some_and(|tail| !tail.is_empty() && !tail.contains('/')));
         github_ok || download_ok
     })
 }
@@ -2163,7 +2172,7 @@ fn live_tap_identity(
             (
                 "Formula/busbar-migrate.rb",
                 "BusbarMigrate",
-                "GetBusbar/busbar",
+                "GetBusbar/busbar-migrate",
             ),
             (
                 "Formula/busbar-admin.rb",
@@ -2193,7 +2202,7 @@ fn live_tap_identity(
     } else if file.eq_ignore_ascii_case("busbar-lite.rb") {
         Some(("BusbarLite", "GetBusbar/busbar"))
     } else if file.eq_ignore_ascii_case("busbar-migrate.rb") {
-        Some(("BusbarMigrate", "GetBusbar/busbar"))
+        Some(("BusbarMigrate", "GetBusbar/busbar-migrate"))
     } else if file.eq_ignore_ascii_case("busbar-admin.rb") {
         Some(("BusbarAdmin", "GetBusbar/busbar-cli-admin"))
     } else {
@@ -2258,6 +2267,7 @@ fn check_ruby_syntax_with_env(bytes: &[u8], extra_env: &[(&str, &str)]) -> Resul
 }
 
 const BUSBAR_APPROVED_REPOS: [&str; 1] = ["GetBusbar/busbar"];
+const BUSBAR_MIGRATE_APPROVED_REPOS: [&str; 2] = ["GetBusbar/busbar-migrate", "GetBusbar/busbar"];
 const BUSBAR_ADMIN_LIVE_REPOS: [&str; 1] = ["GetBusbar/busbar-cli-admin"];
 
 fn has_versioned_release_path(url: &str) -> bool {
@@ -2315,6 +2325,7 @@ fn extract_slots(
     let required_repo = live_identity.map(|(_, repo)| repo);
     let mut approved_repos: Option<&[&str]> = required_repo.map(|repo| match repo {
         "GetBusbar/busbar" => &BUSBAR_APPROVED_REPOS[..],
+        "GetBusbar/busbar-migrate" => &BUSBAR_MIGRATE_APPROVED_REPOS[..],
         "GetBusbar/busbar-cli-admin" => &BUSBAR_ADMIN_LIVE_REPOS[..],
         _ => unreachable!(),
     });
@@ -2531,9 +2542,8 @@ fn extract_slots(
                         });
                         if required_repo.is_none() {
                             approved_repos = class_name.and_then(|name| match name {
-                                "Busbar" | "BusbarLite" | "BusbarMigrate" => {
-                                    Some(&BUSBAR_APPROVED_REPOS[..])
-                                }
+                                "Busbar" | "BusbarLite" => Some(&BUSBAR_APPROVED_REPOS[..]),
+                                "BusbarMigrate" => Some(&BUSBAR_MIGRATE_APPROVED_REPOS[..]),
                                 "BusbarAdmin" => Some(&BUSBAR_ADMIN_LIVE_REPOS[..]),
                                 _ => None,
                             });
@@ -2585,16 +2595,23 @@ fn extract_slots(
             }
         }
     }
-    // Only the exact pair of raw Linux core binaries has implicit OS names.
-    // The class-level Linux dependency must exclude macOS independently.
-    let raw_lite = lite
+    // Only the exact pairs of raw Lite binaries have implicit Linux OS names.
+    // Linux-only raw Lite excludes macOS via a class-level Linux dependency.
+    // Full raw Lite pairs the two signed macOS raw binaries with the two Linux raw binaries.
+    let linux_raw_lite = lite
         && seen_assets.len() == 2
         && seen_assets.contains("busbar-aarch64")
         && seen_assets.contains("busbar-x86_64")
         && requirements.iter().any(|&(scope, requirement, _)| {
             scopes[scope].0 == 0 && requirement.os == Some(TargetOs::Linux)
         });
-    if raw_lite {
+    let full_raw_lite = lite
+        && seen_assets.len() == 4
+        && seen_assets.contains("busbar-aarch64-apple-darwin-lite")
+        && seen_assets.contains("busbar-x86_64-apple-darwin-lite")
+        && seen_assets.contains("busbar-aarch64")
+        && seen_assets.contains("busbar-x86_64");
+    if linux_raw_lite {
         documented_targets = Some(&BUSBAR_TARGETS[2..]);
     }
     let supported = documented_targets.unwrap_or(&explicit_targets);
@@ -2622,13 +2639,21 @@ fn extract_slots(
         let (os, arch) = selected
             .next()
             .ok_or_else(|| format!("archive '{}' has no active documented target", slot.asset))?;
-        if raw_lite {
+        if linux_raw_lite || (full_raw_lite && os == TargetOs::Linux) {
             let expected = match arch {
                 TargetArch::Arm64 => "busbar-aarch64",
                 TargetArch::X86_64 => "busbar-x86_64",
             };
             if os != TargetOs::Linux || slot.asset != expected {
                 return Err(format!("incorrect Linux Lite binary {}", slot.asset));
+            }
+        } else if full_raw_lite && os == TargetOs::Macos {
+            let expected = match arch {
+                TargetArch::Arm64 => "busbar-aarch64-apple-darwin-lite",
+                TargetArch::X86_64 => "busbar-x86_64-apple-darwin-lite",
+            };
+            if slot.asset != expected {
+                return Err(format!("incorrect macOS Lite binary {}", slot.asset));
             }
         } else {
             verify_block_binding(&slot.asset, Some(os), Some(arch))?;

@@ -59,9 +59,13 @@ EOF
   [ -z "$duplicates" ] || err "$f: duplicate sha256"
   b_all=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*([+*/%&|^-]|\*\*|<<|>>|\|\||&&)?=([^=~>]|$)')
   case "$f" in
-    Formula/busbar.rb|Formula/busbar-lite.rb|Formula/busbar-migrate.rb)
+    Formula/busbar.rb|Formula/busbar-lite.rb)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar/v#\{version\})"(\.freeze)?$')
       [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://github.com/$release_repo/releases/download/v#{version} or https://getbusbar.com/download/busbar/v#{version} line"
+      ;;
+    Formula/busbar-migrate.rb)
+      b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"(https://github\.com/'"$release_repo"'/releases/download/v#\{version\}|https://getbusbar\.com/download/busbar(?:-migrate)?/v#\{version\})"(\.freeze)?$')
+      [ "$b_all" -eq 1 ] && [ "$b" -eq 1 ] || err "$f: BASE must be one https://getbusbar.com/download/busbar-migrate/v#{version}, https://getbusbar.com/download/busbar/v#{version}, or https://github.com/$release_repo/releases/download/v#{version} line"
       ;;
     *)
       b=$(count_formula_lines '^[[:space:]]*BASE[[:space:]]*=[[:space:]]*"https://github\.com/'"$release_repo"'/releases/download/v#\{version\}"(\.freeze)?$')
@@ -94,9 +98,18 @@ verify_release_checksums() {
 }
 if [ -n "${BUSBAR_SHA256SUMS+x}${BUSBAR_EXPECTED_VERSION+x}${BUSBAR_RELEASE_TAG+x}" ]; then
   for f in $engine_files; do
+    if [ "$f" = Formula/busbar-migrate.rb ] && [ -n "${BUSBAR_MIGRATE_SHA256SUMS+x}${BUSBAR_MIGRATE_EXPECTED_VERSION+x}${BUSBAR_MIGRATE_RELEASE_TAG+x}" ]; then
+      continue
+    fi
     verify_release_checksums "$f" BUSBAR "${BUSBAR_SHA256SUMS-}" \
       "${BUSBAR_EXPECTED_VERSION-}" "${BUSBAR_RELEASE_TAG-}"
   done
+fi
+if [ -n "${BUSBAR_MIGRATE_SHA256SUMS+x}${BUSBAR_MIGRATE_EXPECTED_VERSION+x}${BUSBAR_MIGRATE_RELEASE_TAG+x}" ]; then
+  if [ -e Formula/busbar-migrate.rb ] || [ -L Formula/busbar-migrate.rb ]; then
+    verify_release_checksums Formula/busbar-migrate.rb BUSBAR_MIGRATE "${BUSBAR_MIGRATE_SHA256SUMS-}" \
+      "${BUSBAR_MIGRATE_EXPECTED_VERSION-}" "${BUSBAR_MIGRATE_RELEASE_TAG-}"
+  fi
 fi
 if [ -n "${BUSBAR_ADMIN_SHA256SUMS+x}${BUSBAR_ADMIN_EXPECTED_VERSION+x}${BUSBAR_ADMIN_RELEASE_TAG+x}" ]; then
   verify_release_checksums Formula/busbar-admin.rb BUSBAR_ADMIN "${BUSBAR_ADMIN_SHA256SUMS-}" \
