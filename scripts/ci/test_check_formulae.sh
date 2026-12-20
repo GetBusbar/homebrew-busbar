@@ -59,8 +59,11 @@ set -eu
 [ "${FAIL_SET_SHAS:-0}" -eq 0 ] || exit 42
 [ "$#" -eq 5 ] && [ "$2" = --check-shas ] || exit 1
 case "$1" in
-  Formula/busbar.rb|Formula/busbar-lite.rb|Formula/busbar-migrate.rb)
+  Formula/busbar.rb|Formula/busbar-lite.rb)
     { [ "$3" = '--checksums=busbar sums' ] || [ "$3" = '--checksums=--busbar.sums' ]; } &&
+      [ "$4" = '--expected-version=1.2.3' ] && [ "$5" = '--release-tag=v1.2.3' ] ;;
+  Formula/busbar-migrate.rb)
+    { [ "$3" = '--checksums=migrate sums' ] || [ "$3" = '--checksums=--migrate.sums' ]; } &&
       [ "$4" = '--expected-version=1.2.3' ] && [ "$5" = '--release-tag=v1.2.3' ] ;;
   Formula/busbar-admin.rb)
     { [ "$3" = '--checksums=admin sums' ] || [ "$3" = '--checksums=--admin.sums' ]; } &&
@@ -72,6 +75,10 @@ EOF
 chmod +x "$tmp/bin/set-shas"
 (
   cd "$tmp"
+  if [ -f Formula/busbar-migrate.rb ]; then
+    export BUSBAR_MIGRATE_SHA256SUMS='migrate sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 \
+      BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
+  fi
   PATH="$tmp/bin:$PATH" BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 \
     BUSBAR_RELEASE_TAG=v1.2.3 BUSBAR_ADMIN_SHA256SUMS='admin sums' \
     BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
@@ -83,6 +90,10 @@ done | diff - "$tmp/checksum-calls"
 : > "$tmp/checksum-calls"
 (
   cd "$tmp"
+  if [ -f Formula/busbar-migrate.rb ]; then
+    export BUSBAR_MIGRATE_SHA256SUMS='--migrate.sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 \
+      BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
+  fi
   PATH="$tmp/bin:$PATH" BUSBAR_SHA256SUMS='--busbar.sums' BUSBAR_EXPECTED_VERSION=1.2.3 \
     BUSBAR_RELEASE_TAG=v1.2.3 BUSBAR_ADMIN_SHA256SUMS='--admin.sums' \
     BUSBAR_ADMIN_EXPECTED_VERSION=4.5.6 BUSBAR_ADMIN_RELEASE_TAG=v4.5.6 \
@@ -96,11 +107,26 @@ done | diff - "$tmp/checksum-calls"
   export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
   reject 'Formula/busbar.rb: release checksum verification'
 )
-(
-  export PATH="$tmp/bin:$PATH"
-  export BUSBAR_MIGRATE_SHA256SUMS='migrate sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
-  reject 'Formula/busbar-migrate.rb: missing formula for BUSBAR_MIGRATE release verification'
-)
+if [ -f "$tmp/Formula/busbar-migrate.rb" ]; then
+  (
+    export PATH="$tmp/bin:$PATH"
+    export BUSBAR_SHA256SUMS='busbar sums' BUSBAR_EXPECTED_VERSION=1.2.3 BUSBAR_RELEASE_TAG=v1.2.3
+    reject 'Formula/busbar-migrate.rb: BUSBAR_MIGRATE_SHA256SUMS, BUSBAR_MIGRATE_EXPECTED_VERSION, and BUSBAR_MIGRATE_RELEASE_TAG must all be nonempty'
+  )
+  rm -f "$tmp/Formula/busbar-migrate.rb"
+  (
+    export PATH="$tmp/bin:$PATH"
+    export BUSBAR_MIGRATE_SHA256SUMS='migrate sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
+    reject 'Formula/busbar-migrate.rb: missing formula for BUSBAR_MIGRATE release verification'
+  )
+  cp Formula/busbar-migrate.rb "$tmp/Formula/busbar-migrate.rb"
+else
+  (
+    export PATH="$tmp/bin:$PATH"
+    export BUSBAR_MIGRATE_SHA256SUMS='migrate sums' BUSBAR_MIGRATE_EXPECTED_VERSION=1.2.3 BUSBAR_MIGRATE_RELEASE_TAG=v1.2.3
+    reject 'Formula/busbar-migrate.rb: missing formula for BUSBAR_MIGRATE release verification'
+  )
+fi
 
 awk '
   /^    depends_on arch: :x86_64/ {

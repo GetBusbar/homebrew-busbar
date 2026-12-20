@@ -228,6 +228,12 @@ class BusbarLite < Formula
 end
 EOF
 reject "depends_on linux does not match enclosing platform target"
+if [ -n "${SET_SHAS_BIN:-}" ]; then
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
+    echo "FAIL: set-shas accepted Linux-only busbar-lite.rb" >&2
+    exit 1
+  fi
+fi
 
 cat > "$tmp/Formula/busbar-lite.rb" <<'EOF'
 class BusbarLite < Formula
@@ -270,6 +276,12 @@ class BusbarLite < Formula
 end
 EOF
 reject "expected platform-specific busbar-lite install"
+if [ -n "${SET_SHAS_BIN:-}" ]; then
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine-legacy-lite-only.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
+    echo "FAIL: set-shas accepted legacy tarball busbar-lite.rb" >&2
+    exit 1
+  fi
+fi
 cp "$tmp/canonical/busbar-lite.rb" "$tmp/Formula/busbar-lite.rb"
 
 cat > "$tmp/Formula/busbar-migrate.rb" <<'EOF'
@@ -316,6 +328,12 @@ reject "BASE must be one https://getbusbar.com/download/busbar-migrate/v#{versio
 if ruby "$repo/scripts/ci/check_formula_bindings.rb" "$tmp/Formula/busbar-migrate.rb" GetBusbar/busbar > "$tmp/log" 2>&1; then
   echo "FAIL: check_formula_bindings.rb accepted engine-hosted unversioned migrate formula" >&2
   exit 1
+fi
+if [ -n "${SET_SHAS_BIN:-}" ]; then
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-migrate.rb --check-shas --checksums=engine-with-legacy-mig.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
+    echo "FAIL: set-shas accepted engine-hosted unversioned busbar-migrate.rb" >&2
+    exit 1
+  fi
 fi
 cp "$tmp/canonical/busbar-migrate.rb" "$tmp/Formula/busbar-migrate.rb"
 
