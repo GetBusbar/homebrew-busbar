@@ -410,10 +410,11 @@ def verify_base(statements, tree, version_index, release_repo, binary)
   end
 
   value = statements[base_index][2]
-  if value[0] == :call && value.dig(2, 1) == "." && value.dig(3, 1) == "freeze"
-    value = value[1]
+  # A frozen string cannot be mutated in place after this literal is validated.
+  unless value[0] == :call && value.dig(2, 1) == "." && value.dig(3, 1) == "freeze"
+    raise "BASE must be frozen"
   end
-  parts = string_parts([value])
+  parts = string_parts([value[1]])
   prefix, interpolation = parts
   allowed_prefixes = if binary == "busbar-migrate"
                        ["https://getbusbar.com/download/busbar-migrate/v"]

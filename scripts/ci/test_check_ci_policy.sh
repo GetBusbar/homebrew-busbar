@@ -47,15 +47,15 @@ awk '
   job && /^  timeout: 3h$/ { explicit_timeout = 1 }
   END { exit !explicit_timeout }
 ' .gitlab-ci.yml
-reject timeout <<'YAML'
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
 .native-check:
   'timeout': '30 minutes'
 YAML
-reject timeout <<'YAML'
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
 job:
   "timeout": one hour
 YAML
-reject timeout <<'YAML'
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
 job:
   timeout: 2h
 YAML
@@ -178,7 +178,7 @@ job:
   ? tags
   : [native]
 YAML
-reject timeout <<'YAML'
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
 job:
   variables:
     timeout: "30s"
@@ -420,7 +420,7 @@ YAML
 reject 'retired protected runner class: native-protected' <<'YAML'
 build:linux: {script: [make], tags: [native-protected], timeout: 3h}
 YAML
-reject timeout <<'YAML'
+reject 'timeout must be written in hours and be at least 3h' <<'YAML'
 build:linux: {script: [make], tags: [native], timeout: 1h}
 YAML
 reject 'retired protected runner class: native-protected' <<'YAML'
@@ -580,5 +580,157 @@ job: &job
   script: rm
     *.o
   after_script: *commands
+YAML
+# An alias key resolves to a policy key that the checker cannot see.
+reject 'YAML aliases are not allowed as mapping keys' <<'YAML'
+variables: {K: &k tags}
+job:
+  timeout: 3h
+  *k : [native-protected]
+YAML
+reject 'YAML aliases are not allowed as mapping keys' <<'YAML'
+variables: {K: &k tags}
+job: {timeout: 3h, *k : [native-protected]}
+YAML
+reject 'YAML aliases are not allowed as mapping keys' <<'YAML'
+variables: {K: &k include}
+*k : [{local: jobs.yml}]
+job: {timeout: 3h}
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+job:
+  timeout: 3h
+  variables:
+    "*x": quoted
+YAML
+# Tagged bodies can pull in policy keys from mappings that are never checked.
+reject 'explicit YAML tags are not allowed on default or job mappings' <<'YAML'
+.x: {y: {tags: [native-protected]}}
+default: !reference [.x, y]
+job: {timeout: 3h, script: make}
+YAML
+reject 'explicit YAML tags are not allowed on default or job mappings' <<'YAML'
+.x: {y: {tags: [native-protected]}}
+default:
+  !reference [.x, y]
+job: {timeout: 3h, script: make}
+YAML
+reject 'explicit YAML tags are not allowed on default or job mappings' <<'YAML'
+.x: {y: {tags: [native-protected]}}
+default: &d
+  !reference
+    [.x, y]
+job: {timeout: 3h, script: make}
+YAML
+reject 'explicit YAML tags are not allowed on default or job mappings' <<'YAML'
+.x: {y: {timeout: 10m}}
+.good: {timeout: 3h}
+.bad: !reference [.x, y]
+job: {extends: [.good, .bad]}
+YAML
+reject 'explicit YAML tags are not allowed on default or job mappings' <<'YAML'
+job:
+  !<tag:yaml.org,2002:map> {timeout: 3h}
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+.x: {script: [make]}
+job:
+  !!str script: !reference [.x, script]
+  timeout: 3h
+YAML
+# YAML ends a line at these characters, so they must not hide keys in a comment.
+for break in '\r' '\302\205' '\342\200\250' '\342\200\251'; do
+  case "$break" in
+    '\r') expected='bare carriage returns are not allowed' ;;
+    *) expected='Unicode line breaks are not allowed' ;;
+  esac
+  if output=$(printf "job:\n  timeout: 3h\n  # x$break  tags: [native-protected]\n" |
+      sh "$checker" /dev/stdin 2>&1) ||
+      ! printf '%s\n' "$output" | grep -Fq "$expected"; then
+    printf 'line break %s: %s\n' "$break" "$output" >&2
+    exit 1
+  fi
+done
+printf 'job:\r\n  # comment\r\n  timeout: 3h\r\n  tags: [native]\r\n\r\n  variables: {\r\n    A: b,\r\n  }\r\n' |
+  sh "$checker" /dev/stdin
+# Continuations of plain mapping values must not open quoted scalars or flow maps.
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script: echo a
+    - "b
+  tags: [native-protected]
+  # "
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    echo a
+    - "b
+  tags: [native-protected]
+  # "
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    &command
+    echo a
+    - "b
+  tags: [native-protected]
+  # "
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script: echo a
+    {b
+  tags: [native-protected]
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    "echo a
+    - 'b
+    c"
+  tags: [native-protected]
+  # '
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    - &command "echo a
+      - 'b
+      c"
+  tags: [native-protected]
+  # '
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    -
+      "echo a
+      - 'b
+      c"
+  tags: [native-protected]
+  # '
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+job:
+  timeout: 3h
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: always
+  environment:
+    name: github
+    action: access
+  script:
+    echo a
+    - "b
+  tags: [native]
 YAML
 echo "check_ci_policy self-test OK"

@@ -585,6 +585,39 @@ fn heredoc_position(prefix: &str, tail: &[u8]) -> bool {
     if let Some(before) = prefix.strip_suffix(':') {
         return !before.ends_with(['$', ':']) && !tail.first().is_some_and(u8::is_ascii_lowercase);
     }
+    // Ruby expects an expression after a range operator or one of these keywords.
+    if prefix.ends_with("..") {
+        return true;
+    }
+    let token = prefix
+        .rsplit(|c: char| !identifier_char(c))
+        .next()
+        .unwrap_or("");
+    if matches!(
+        token,
+        "and"
+            | "or"
+            | "not"
+            | "return"
+            | "if"
+            | "unless"
+            | "while"
+            | "until"
+            | "when"
+            | "then"
+            | "else"
+            | "elsif"
+            | "do"
+            | "in"
+            | "begin"
+            | "ensure"
+            | "case"
+            | "rescue"
+            | "break"
+            | "next"
+    ) {
+        return !prefix[..prefix.len() - token.len()].ends_with(['.', ':', '$']);
+    }
     let operand = prefix.trim_end_matches([
         '+', '-', '*', '/', '%', '<', '>', '&', '|', '^', '!', '~', '?',
     ]);
@@ -1123,6 +1156,7 @@ fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     if code
         .strip_prefix("url")
         .is_some_and(|tail| tail.starts_with('(') || tail.trim_start().starts_with(['"', '\'']))
+        || setter_call(code, "", "url")
     {
         return Some("url");
     }
@@ -1158,7 +1192,16 @@ fn setter_call(code: &str, following: &str, name: &str) -> bool {
         if !word.is_empty() && word != "?" {
             return !matches!(
                 word,
-                "if" | "unless" | "while" | "until" | "rescue" | "and" | "or" | "do" | "end"
+                "if" | "unless"
+                    | "while"
+                    | "until"
+                    | "rescue"
+                    | "and"
+                    | "or"
+                    | "do"
+                    | "end"
+                    | "then"
+                    | "else"
             );
         }
         if let Some(tail) = argument.strip_prefix(['+', '-', '*', '&', '/', '%', '?', '!', '~']) {
@@ -5380,6 +5423,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inline_url_setters_and_preserves_reads() {
+        let dir = Dir::new("inline-url-setters");
+        let source = formula("1.5.5", &two('a', 'b'));
+        for statement in [
+            "nil; url OTHER_URL",
+            "self.url OTHER_URL",
+            "nil; url other_url",
+        ] {
+            let original =
+                source.replace("  on_linux do", &format!("  {statement}\n  on_linux do"));
+            assert_release_checks_reject(
+                &dir,
+                &original,
+                "url declaration must be on its own line",
+            );
+        }
+        let after_pair = source.replace(
+            &format!("      sha256 \"{}\"\n", hex('a')),
+            &format!("      sha256 \"{}\"\n      nil; url EVIL_URL\n", hex('a')),
+        );
+        assert_ne!(after_pair, source);
+        assert_release_checks_reject(&dir, &after_pair, "url declaration must be on its own line");
+
+        for statement in [
+            "puts url",
+            "puts url.to_s",
+            "puts url if url",
+            "puts url if url == nil",
+            "label = if url then url else nil end",
+            "FIELDS = [:url]",
+        ] {
+            let original =
+                source.replace("  on_linux do", &format!("  {statement}\n  on_linux do"));
+            assert_eq!(
+                verify_formula(&original),
+                Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
     fn ruby_punctuation_globals_do_not_open_literals() {
         let dir = Dir::new("punctuation-globals");
         for global in ["$'", "$\"", "$`"] {
@@ -5415,6 +5500,9 @@ mod tests {
             "!<<~EOS",
             "note(text:<<~EOS)",
             "ready ? \"first\" :<<~EOS",
+            "\"first\"..<<~EOS",
+            "\"first\"...<<~EOS",
+            "nil or<<~EOS",
         ] {
             let missing = format!(
                 "{}      text = {expression}\n{}      EOS\n{}",

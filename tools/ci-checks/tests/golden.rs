@@ -173,7 +173,7 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
             "--version".to_string(),
             version.clone(),
             "--release-tag".to_string(),
-            release_tag,
+            release_tag.clone(),
         ]);
         run_in(work, &pair_args)
             .unwrap_or_else(|e| panic!("{}: set-shas ASSET=SHA256 failed: {:?}", name, e));
@@ -190,10 +190,18 @@ fn archive_bound_matching_reproduces_recorded_formulae() {
         for (sha, _) in &entries {
             positional_args.push(sha.clone());
         }
-        positional_args.push("--version".to_string());
-        positional_args.push(version.clone());
+        positional_args.extend([
+            "--version".to_string(),
+            version.clone(),
+            "--release-tag".to_string(),
+            release_tag,
+        ]);
         assert!(
-            matches!(run_in(work, &positional_args), Err(Failure::Error(_))),
+            matches!(
+                run_in(work, &positional_args),
+                Err(Failure::Error(message))
+                    if message.contains("bare positional checksums are not allowed")
+            ),
             "{}: bare positional checksums should be rejected",
             name
         );

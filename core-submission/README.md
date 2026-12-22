@@ -18,8 +18,12 @@ and has been verified locally:
 1. Bump `url`/`sha256` to the version you want to ship.
 2. `brew tap homebrew/core --force` (get a local core checkout), copy this file to
    `$(brew --repository homebrew/core)/Formula/b/busbar.rb`.
-3. `brew audit --new --strict busbar` and `brew install --build-from-source busbar`
-   one more time, then open a PR to homebrew/homebrew-core.
+3. Run these checks one more time, then open a PR to homebrew/homebrew-core:
+   - `HOMEBREW_NO_INSTALL_FROM_API=1 brew audit --new --strict homebrew/core/busbar`
+   - `HOMEBREW_NO_INSTALL_FROM_API=1 brew install --build-from-source homebrew/core/busbar`
+
+   The variable makes brew use the local core checkout instead of the JSON API, and
+   the qualified name avoids the tap's prebuilt `busbar`.
 
 Remaining gates are outside the formula: (a) Homebrew's Linux CI must build it
 (jemalloc-on-Linux), and (b) **notability** - core reviewers gauge project traction,
