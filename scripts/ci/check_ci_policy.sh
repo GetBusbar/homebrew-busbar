@@ -6,7 +6,8 @@ if [ "$#" -gt 1 ] || [ -z "${1-.gitlab-ci.yml}" ]; then
     exit 2
 fi
 file=${1-.gitlab-ci.yml}
-awk -v file="$file" -v bom="$(printf '\357\273\277')" '
+awk -v file="$file" -v bom="$(printf '\357\273\277')" \
+    -v nel="$(printf '\302\205')" -v ls="$(printf '\342\200\250')" -v ps="$(printf '\342\200\251')" '
 function trim(s) {
     sub(/^[[:space:]]+/, "", s)
     sub(/[[:space:]]+$/, "", s)
@@ -161,6 +162,11 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
             fail("unparseable top-level mapping: " s)
         return
     }
+    # The raw first character keeps a quoted key such as "*x" legal.
+    if (substr(s,1,1) == "*") {
+        fail("YAML aliases are not allowed as mapping keys")
+        return
+    }
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
     if (in_variables && key == "BUSBAR_POOL_SUFFIX") {
@@ -212,11 +218,13 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
     }
     if (role == "default" || role == "job") {
         if (value ~ /^\*/) reject_policy_alias()
+        else if (tagged) reject_policy_tag()
         policy_body_pending = !in_flow && value == ""
     }
     if (!in_flow && value == "") {
         block_key_indent[++block_depth] = indent
         block_role[block_depth] = role
+        value_pending = 1
     }
     if (key == "variables" && value == "" && !in_flow && variables_indent < 0)
         variables_indent = indent
@@ -245,11 +253,18 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
         } else start_flow_map(substr(value,2), in_variables, role)
     } else if (!in_flow && starts_quoted_scalar(value)) {
         scalar_quote = substr(value,1,1)
+    } else if (!in_flow && plain_scalar(value)) {
+        # Deeper lines continue the scalar, whatever they look like.
+        block_indent = indent
     }
 }
 # An alias would supply policy keys that were anchored outside a policy role.
 function reject_policy_alias() {
     fail("YAML aliases are not allowed as default or job mappings")
+}
+# A tagged body such as !reference can supply policy keys that are never checked.
+function reject_policy_tag() {
+    fail("explicit YAML tags are not allowed on default or job mappings")
 }
 function plain_scalar(s) {
     return s != "" && !index("[]{}*|>" sq dq, substr(s,1,1)) && s !~ /:([[:space:]]|$)/
@@ -412,6 +427,10 @@ BEGIN {
 }
 {
     if (FNR == 1 && index($0, bom) == 1) $0 = substr($0, length(bom) + 1)
+    # YAML also ends a line at these characters. A trailing CR belongs to CRLF.
+    line_break = index($0, "\r")
+    if (line_break && line_break < length($0)) fail("bare carriage returns are not allowed")
+    if (index($0, nel) || index($0, ls) || index($0, ps)) fail("Unicode line breaks are not allowed")
     if (scalar_quote != "") {
         if (quoted(scalar_quote $0)) scalar_quote = ""
         next
@@ -506,6 +525,7 @@ BEGIN {
     if (tag_indent >= 0 && tag_item_indent < 0) fail("tags must be a flow list or block list")
     tag_indent = -1
     if (s ~ /^-([[:space:]]+|$)/) {
+        value_pending = 0
         while (block_depth && block_key_indent[block_depth] > indent) block_depth--
         parent = "other"
         dash_indent = indent
@@ -528,20 +548,30 @@ BEGIN {
             block_indent = dash_indent
             next
         }
-        if (starts_quoted_scalar(s)) {
-            scalar_quote = substr(s,1,1)
-            next
-        }
         item_indent = dash_indent
     } else {
         parent = block_parent(indent)
     }
     value = properties(s)
-    # Deeper lines continue a plain sequence scalar, whatever they look like.
-    if (item_indent >= 0 && indent > item_indent && plain_scalar(value)) block_indent = item_indent
-    if (value != "") item_indent = -1
-    if (policy_body_pending && parent ~ /^(default|job)$/ && value ~ /^\*/) reject_policy_alias()
-    if (value != "") policy_body_pending = 0
+    if (policy_body_pending && parent ~ /^(default|job)$/) {
+        if (value ~ /^\*/ && !separator(value, 0)) reject_policy_alias()
+        # A tag before a block key belongs to the key, not to the whole body.
+        else if (tagged && (value ~ /^[{\[]/ || !separator(value, 0))) reject_policy_tag()
+    }
+    if (value != "") {
+        # A sequence item or the value of the previous key. Deeper lines continue
+        # a plain scalar, whatever they look like.
+        scalar_indent = -1
+        if (item_indent >= 0 && indent > item_indent) scalar_indent = item_indent
+        else if (value_pending) scalar_indent = block_key_indent[block_depth]
+        item_indent = -1
+        policy_body_pending = value_pending = 0
+        if (scalar_indent >= 0 && plain_scalar(value)) block_indent = scalar_indent
+        else if (scalar_indent >= 0 && starts_quoted_scalar(value)) {
+            scalar_quote = substr(value,1,1)
+            next
+        }
+    }
     if (substr(value,1,1) == "{") {
         start_flow_map(substr(value,2), variables_indent >= 0, parent)
     } else mapping(s, indent, 0, variables_indent >= 0, parent)

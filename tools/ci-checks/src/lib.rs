@@ -585,6 +585,39 @@ fn heredoc_position(prefix: &str, tail: &[u8]) -> bool {
     if let Some(before) = prefix.strip_suffix(':') {
         return !before.ends_with(['$', ':']) && !tail.first().is_some_and(u8::is_ascii_lowercase);
     }
+    // Ruby expects an expression after a range operator or one of these keywords.
+    if prefix.ends_with("..") {
+        return true;
+    }
+    let token = prefix
+        .rsplit(|c: char| !identifier_char(c))
+        .next()
+        .unwrap_or("");
+    if matches!(
+        token,
+        "and"
+            | "or"
+            | "not"
+            | "return"
+            | "if"
+            | "unless"
+            | "while"
+            | "until"
+            | "when"
+            | "then"
+            | "else"
+            | "elsif"
+            | "do"
+            | "in"
+            | "begin"
+            | "ensure"
+            | "case"
+            | "rescue"
+            | "break"
+            | "next"
+    ) {
+        return !prefix[..prefix.len() - token.len()].ends_with(['.', ':', '$']);
+    }
     let operand = prefix.trim_end_matches([
         '+', '-', '*', '/', '%', '<', '>', '&', '|', '^', '!', '~', '?',
     ]);
@@ -1123,6 +1156,7 @@ fn inline_formula_declaration(code: &str) -> Option<&'static str> {
     if code
         .strip_prefix("url")
         .is_some_and(|tail| tail.starts_with('(') || tail.trim_start().starts_with(['"', '\'']))
+        || setter_call(code, "", "url")
     {
         return Some("url");
     }
@@ -1158,7 +1192,16 @@ fn setter_call(code: &str, following: &str, name: &str) -> bool {
         if !word.is_empty() && word != "?" {
             return !matches!(
                 word,
-                "if" | "unless" | "while" | "until" | "rescue" | "and" | "or" | "do" | "end"
+                "if" | "unless"
+                    | "while"
+                    | "until"
+                    | "rescue"
+                    | "and"
+                    | "or"
+                    | "do"
+                    | "end"
+                    | "then"
+                    | "else"
             );
         }
         if let Some(tail) = argument.strip_prefix(['+', '-', '*', '&', '/', '%', '?', '!', '~']) {
