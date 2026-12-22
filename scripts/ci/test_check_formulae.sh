@@ -541,6 +541,24 @@ for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.
   reject "$formula: mirror declarations are unsupported"
   cp "$formula" "$tmp/$formula"
 done
+for formula in Formula/busbar.rb Formula/busbar-admin.rb core-submission/busbar.rb; do
+  for fixture in 'url send(:url, VALUE)' 'sha256 self.send :"sha256", VALUE' \
+    'version __send__("version", *VALUES)' "url public_send 'url', VALUE" \
+    'release send("\x75rl", VALUE)'; do
+    CALL="${fixture#* }" awk '{ print } /^  homepage / { print "  " ENVIRON["CALL"] }' \
+      "$formula" > "$tmp/$formula"
+    reject "$formula: reflective ${fixture%% *} declarations are unsupported"
+  done
+  awk '
+    { print }
+    /^  homepage / {
+      print "  FIELDS = [:url, :sha256, :version].freeze"
+      print "  send(:desc, \"Example\")\n  puts send(:version)"
+    }
+  ' "$formula" > "$tmp/$formula"
+  (cd "$tmp" && sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+  cp "$formula" "$tmp/$formula"
+done
 for binary in busbar busbar-admin; do
   formula=Formula/$binary.rb
   awk '{ print } /^  homepage / { print "  head \"https://example.com/busbar.git\"" }' \

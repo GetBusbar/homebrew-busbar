@@ -5172,6 +5172,8 @@ mod tests {
                     "    items = []\n    item = 'value'\n",
                     "    items <<item\n    'prefix' <<item\n",
                     "    {} <<item\n",
+                    "    $><<item\n    $:<<item\n    items.empty?<<item\n",
+                    "    items.+<<item\n    %q|a|<<item\n    /x/<<item\n",
                     "    text = <<EOS\nversion \"9.9.9\"\nEOS\n",
                     "    puts <<EOS\nversion \"9.9.9\"\nEOS\n",
                     "    puts(<<EOS)\nversion \"9.9.9\"\nEOS\n",
@@ -5199,6 +5201,207 @@ mod tests {
             fs::read_to_string(path).unwrap(),
             insert(formula("1.5.6", &two('c', 'd')))
         );
+    }
+
+    fn assert_release_checks_reject(dir: &Dir, original: &str, expected: &str) {
+        let path = dir.write(original);
+        for error in [
+            verify_formula(original).unwrap_err(),
+            verify_checksums(
+                &Root::open(&dir.0).unwrap(),
+                &path,
+                &exact_two('a', 'b'),
+                Some("1.5.5"),
+                Some("v1.5.5"),
+            )
+            .unwrap_err(),
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5"),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(error.contains(expected), "{error}\n{original}");
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn rejects_reflective_release_setters_and_preserves_symbols() {
+        let dir = Dir::new("reflective-setters");
+        let source = formula("1.5.5", &two('a', 'b'));
+        for name in ["url", "sha256", "version"] {
+            for call in [
+                format!("send(:{name}, VALUE)"),
+                format!("self.send :{name}, VALUE"),
+                format!("send(:\"{name}\", VALUE)"),
+                format!("__send__(\"{name}\", VALUE)"),
+                format!("public_send '{name}', VALUE"),
+                format!("send(%s({name}), VALUE)"),
+                format!("send(\n    # note\n    :{name}, VALUE)"),
+            ] {
+                let original = source.replace("  on_linux do", &format!("  {call}\n  on_linux do"));
+                assert_release_checks_reject(
+                    &dir,
+                    &original,
+                    &format!("reflective {name} declarations are unsupported"),
+                );
+            }
+        }
+        let escaped = source.replace("  on_linux do", "  send(\"\\x75rl\", VALUE)\n  on_linux do");
+        assert_release_checks_reject(
+            &dir,
+            &escaped,
+            "reflective release declarations are unsupported",
+        );
+
+        for statement in [
+            "FIELDS = [:url, :sha256, :version].freeze",
+            "send(:desc, \"Example\")",
+            "send(:version_label, VALUE)",
+            "puts send(:version)",
+            "puts version.to_s",
+            "# send(:url, VALUE)",
+            "NOTE = 'send(:url, VALUE)'",
+        ] {
+            let original =
+                source.replace("  on_linux do", &format!("  {statement}\n  on_linux do"));
+            assert_eq!(
+                verify_formula(&original),
+                Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_punctuation_globals_do_not_open_literals() {
+        let dir = Dir::new("punctuation-globals");
+        for global in ["$'", "$\"", "$`"] {
+            let source = format!("first = {global}\nsecond = 2\nthird = {global}\nfourth = 4\n");
+            let (parsed, _) = ruby_lines(&source).unwrap();
+            let actual: Vec<_> = parsed.iter().map(|line| (line.start, line.code)).collect();
+            assert_eq!(actual, lines(&source).collect::<Vec<_>>(), "{global}");
+
+            let original = formula("1.5.5", &two('a', 'b')).replace(
+                "  on_linux do",
+                &format!(
+                    "  first = {global}\n  sha256 CHECKSUM\n  second = {global}\n  on_linux do"
+                ),
+            );
+            assert_release_checks_reject(&dir, &original, "malformed sha256 line");
+        }
+    }
+
+    #[test]
+    fn operator_adjacent_heredocs_do_not_supply_declarations() {
+        let dir = Dir::new("operator-heredoc");
+        let live = include_str!("../../../Formula/busbar.rb");
+        let version = formula_version(live).unwrap().unwrap();
+        let busbar = live.replace(&format!("version \"{version}\""), "version \"1.5.5\"");
+        let url = "      url \"#{BASE}/busbar-aarch64-unknown-linux-gnu.tar.gz\"\n";
+        let start = busbar.find(url).unwrap();
+        let sha_start = start + url.len();
+        let end = sha_start + busbar[sha_start..].find('\n').unwrap() + 1;
+        for expression in [
+            "\"Notes: \" +<<~EOS",
+            "\"%s\" %<<~EOS",
+            "ready &&<<~EOS",
+            "!<<~EOS",
+            "note(text:<<~EOS)",
+            "ready ? \"first\" :<<~EOS",
+        ] {
+            let missing = format!(
+                "{}      text = {expression}\n{}      EOS\n{}",
+                &busbar[..start],
+                &busbar[start..end],
+                &busbar[end..]
+            );
+            assert_release_checks_reject(
+                &dir,
+                &missing,
+                "expected exactly one archive for Linux/Arm64, found 0",
+            );
+
+            let insert = |source: String| {
+                source.replace(
+                    "  on_linux do",
+                    &format!(
+                        "  NOTES = {expression}\n    url \"#{{BASE}}/{MAC_ARM}\"\n    sha256 \"{}\"\n  EOS\n  on_linux do",
+                        hex('e')
+                    ),
+                )
+            };
+            let original = insert(formula("1.5.5", &two('a', 'b')));
+            assert_eq!(
+                verify_formula(&original),
+                Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                "{expression}"
+            );
+            let path = dir.write(&original);
+            update(
+                &dir.0,
+                &path,
+                &exact_two('c', 'd'),
+                None,
+                Some("1.5.5"),
+                Some("v1.5.5"),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                insert(formula("1.5.5", &two('c', 'd')))
+            );
+        }
+    }
+
+    #[test]
+    fn literal_interpolation_allows_bare_reads_and_rejects_setters() {
+        let dir = Dir::new("interpolated-setters");
+        let source = formula("1.5.5", &two('a', 'b'));
+        let insert = |template: &str, expression: &str| {
+            let literal = template.replace("EXPR", expression);
+            source.replace(
+                "  on_linux do",
+                &format!("  NOTES = {literal}\n  on_linux do"),
+            )
+        };
+        for template in [
+            "\"#{EXPR}\"",
+            "`#{EXPR}`",
+            "%Q(#{EXPR})",
+            "%W(#{EXPR})",
+            "/#{EXPR}/",
+            "%r(#{EXPR})",
+            "\"first\n  #{EXPR}\n  last\"",
+            "<<~EOS\n    #{EXPR}\n  EOS",
+        ] {
+            for (setter, name) in [
+                ("url VALUE", "url"),
+                ("self.url(VALUE)", "url"),
+                ("sha256 VALUE", "sha256"),
+                ("version VALUE", "version"),
+                ("send(:url, VALUE)", "url"),
+            ] {
+                assert_release_checks_reject(
+                    &dir,
+                    &insert(template, setter),
+                    &format!("{name} declaration"),
+                );
+            }
+            for read in ["version", "BASE", "url", "version.to_s", "sha256()"] {
+                let original = insert(template, read);
+                assert_eq!(
+                    verify_formula(&original),
+                    Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                    "{original}"
+                );
+            }
+        }
     }
 
     #[test]
