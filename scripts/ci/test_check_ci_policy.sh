@@ -499,4 +499,86 @@ job:
   timeout: 3h
   script: make
 YAML
+# Continuations of plain sequence scalars must not open a quoted scalar that
+# swallows later policy keys.
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    - echo one
+      - "two
+  tags: [native-protected]
+  variables: {NOTE: "x"}
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    - - echo one
+        - "two
+  tags: [native-protected]
+  variables: {NOTE: "x"}
+YAML
+reject 'retired protected runner class: native-protected' <<'YAML'
+job:
+  timeout: 3h
+  script:
+    -
+      echo one
+      - "two
+  tags: [native-protected]
+  variables: {NOTE: "x"}
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+job:
+  timeout: 3h
+  script:
+    - echo one
+      - "two
+    - - echo three
+      - echo four
+  tags: [native]
+  variables: {NOTE: "x"}
+YAML
+reject 'YAML aliases are not allowed as default or job mappings' <<'YAML'
+.shared:
+  body: &body
+    tags: [native-protected]
+default: *body
+job:
+  timeout: 3h
+  script: make
+YAML
+reject 'YAML aliases are not allowed as default or job mappings' <<'YAML'
+.shared:
+  body: &body
+    tags: [native-protected]
+.template: *body
+job:
+  extends: .template
+  timeout: 3h
+  script: make
+YAML
+reject 'YAML aliases are not allowed as default or job mappings' <<'YAML'
+.shared:
+  body: &body
+    tags: [native-protected]
+default:
+  *body
+job:
+  timeout: 3h
+  script: make
+YAML
+sh "$checker" /dev/stdin <<'YAML'
+.commands: &commands
+  - |
+    make
+  - &clean make clean
+  - *clean
+job: &job
+  timeout: 3h
+  script: rm
+    *.o
+  after_script: *commands
+YAML
 echo "check_ci_policy self-test OK"

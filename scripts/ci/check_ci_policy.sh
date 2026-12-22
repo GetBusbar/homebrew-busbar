@@ -210,6 +210,10 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
     if (key == "<<" && parent ~ /^(root|default|job|inherit)$/) {
         fail("YAML merges are not allowed in timeout policy mappings")
     }
+    if (role == "default" || role == "job") {
+        if (value ~ /^\*/) reject_policy_alias()
+        policy_body_pending = !in_flow && value == ""
+    }
     if (!in_flow && value == "") {
         block_key_indent[++block_depth] = indent
         block_role[block_depth] = role
@@ -242,6 +246,13 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
     } else if (!in_flow && starts_quoted_scalar(value)) {
         scalar_quote = substr(value,1,1)
     }
+}
+# An alias would supply policy keys that were anchored outside a policy role.
+function reject_policy_alias() {
+    fail("YAML aliases are not allowed as default or job mappings")
+}
+function plain_scalar(s) {
+    return s != "" && !index("[]{}*|>" sq dq, substr(s,1,1)) && s !~ /:([[:space:]]|$)/
 }
 function starts_quoted_scalar(s,    first) {
     first = substr(s,1,1)
@@ -395,7 +406,7 @@ BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
     tag_indent = timeout_indent = timeout_scalar_indent = block_indent = variables_indent = -1
-    inherit_list_indent = extends_indent = extends_scalar_indent = -1
+    inherit_list_indent = extends_indent = extends_scalar_indent = item_indent = -1
     block_depth = 0
     block_role[0] = "root"
 }
@@ -502,10 +513,16 @@ BEGIN {
             block_key_indent[++block_depth] = dash_indent
             block_role[block_depth] = "other"
         }
-        if (s == "-") next
-        match(s,/^-[[:space:]]+/)
-        indent += RLENGTH
-        s = substr(s,RLENGTH+1)
+        # Descend through compact nested sequences to the innermost item.
+        while (match(s,/^-[[:space:]]+/)) {
+            dash_indent = indent
+            indent += RLENGTH
+            s = substr(s,RLENGTH+1)
+        }
+        if (s == "-") {
+            item_indent = indent
+            next
+        }
         if (explicit_mapping(s)) next
         if (properties(s) ~ /^[|>][0-9+-]*$/) {
             block_indent = dash_indent
@@ -515,10 +532,16 @@ BEGIN {
             scalar_quote = substr(s,1,1)
             next
         }
+        item_indent = dash_indent
     } else {
         parent = block_parent(indent)
     }
     value = properties(s)
+    # Deeper lines continue a plain sequence scalar, whatever they look like.
+    if (item_indent >= 0 && indent > item_indent && plain_scalar(value)) block_indent = item_indent
+    if (value != "") item_indent = -1
+    if (policy_body_pending && parent ~ /^(default|job)$/ && value ~ /^\*/) reject_policy_alias()
+    if (value != "") policy_body_pending = 0
     if (substr(value,1,1) == "{") {
         start_flow_map(substr(value,2), variables_indent >= 0, parent)
     } else mapping(s, indent, 0, variables_indent >= 0, parent)
