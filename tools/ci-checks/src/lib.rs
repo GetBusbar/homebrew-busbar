@@ -5380,6 +5380,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inline_url_setters_and_preserves_reads() {
+        let dir = Dir::new("inline-url-setters");
+        let source = formula("1.5.5", &two('a', 'b'));
+        for statement in [
+            "nil; url OTHER_URL",
+            "self.url OTHER_URL",
+            "nil; url other_url",
+        ] {
+            let original =
+                source.replace("  on_linux do", &format!("  {statement}\n  on_linux do"));
+            assert_release_checks_reject(
+                &dir,
+                &original,
+                "url declaration must be on its own line",
+            );
+        }
+        let after_pair = source.replace(
+            &format!("      sha256 \"{}\"\n", hex('a')),
+            &format!("      sha256 \"{}\"\n      nil; url EVIL_URL\n", hex('a')),
+        );
+        assert_ne!(after_pair, source);
+        assert_release_checks_reject(&dir, &after_pair, "url declaration must be on its own line");
+
+        for statement in [
+            "puts url",
+            "puts url.to_s",
+            "puts url if url",
+            "puts url if url == nil",
+            "label = if url then url else nil end",
+            "FIELDS = [:url]",
+        ] {
+            let original =
+                source.replace("  on_linux do", &format!("  {statement}\n  on_linux do"));
+            assert_eq!(
+                verify_formula(&original),
+                Ok(vec![MAC_ARM.to_string(), LINUX_INTEL.to_string()]),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
     fn ruby_punctuation_globals_do_not_open_literals() {
         let dir = Dir::new("punctuation-globals");
         for global in ["$'", "$\"", "$`"] {
@@ -5415,6 +5457,9 @@ mod tests {
             "!<<~EOS",
             "note(text:<<~EOS)",
             "ready ? \"first\" :<<~EOS",
+            "\"first\"..<<~EOS",
+            "\"first\"...<<~EOS",
+            "nil or<<~EOS",
         ] {
             let missing = format!(
                 "{}      text = {expression}\n{}      EOS\n{}",

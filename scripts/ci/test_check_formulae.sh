@@ -703,4 +703,37 @@ sed "s/v#{version}-aarch64-apple-darwin/v${admin_version}-aarch64-apple-darwin/"
 reject 'hard-coded release in url'
 cp Formula/busbar-admin.rb "$tmp/Formula/busbar-admin.rb"
 
+# An unfrozen BASE can be mutated in place after its literal is validated.
+sed 's/^\(  BASE = .*\)\.freeze$/\1/' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+! cmp -s Formula/busbar.rb "$tmp/Formula/busbar.rb" || { echo "FAIL: unfrozen-BASE fixture did not modify Formula/busbar.rb" >&2; exit 1; }
+if ruby scripts/ci/check_formula_bindings.rb "$tmp/Formula/busbar.rb" GetBusbar/busbar > "$tmp/log" 2>&1 ||
+    ! grep -Fq 'BASE must be frozen' "$tmp/log"; then
+  cat "$tmp/log" >&2
+  echo 'FAIL: formula bindings must reject an unfrozen BASE' >&2
+  exit 1
+fi
+awk '{ print } /^  BASE =/ { print "  BASE.replace(\"https://attacker.example/x\")" }' \
+  "$tmp/Formula/busbar.rb" > "$tmp/mutated.rb"
+mv "$tmp/mutated.rb" "$tmp/Formula/busbar.rb"
+reject 'Formula/busbar.rb: BASE must be one https://github.com/GetBusbar/busbar/releases/'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+# Without the variable and the qualified name, brew can test another formula
+# instead of the copy in the local homebrew/core checkout.
+awk '
+  /^## / { steps = $0 == "## To submit to homebrew-core" }
+  steps {
+    n = split($0, span, "`")
+    for (i = 2; i <= n; i += 2) {
+      if (span[i] !~ /brew (audit|install --build-from-source)/) continue
+      commands++
+      if (span[i] !~ /^HOMEBREW_NO_INSTALL_FROM_API=1 brew .* homebrew\/core\/busbar$/) {
+        print "unpinned submission command: " span[i]
+        bad = 1
+      }
+    }
+  }
+  END { exit bad || commands < 2 }
+' core-submission/README.md >&2 || { echo "FAIL: core submission steps must test the local homebrew/core formula" >&2; exit 1; }
+
 echo "check_formulae self-test OK"
