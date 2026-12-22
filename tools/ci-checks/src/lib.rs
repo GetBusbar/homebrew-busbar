@@ -19,6 +19,7 @@ pub type Result<T> = std::result::Result<T, String>;
 
 const MAX_VERSION_BYTES: usize = 128;
 const MAX_ASSET_NAME_BYTES: usize = 256;
+const RELEASE_SETTERS: [&str; 3] = ["url", "sha256", "version"];
 
 pub const USAGE: &str = "usage: set-shas FORMULA --checksums FILE [--version VERSION | --expected-version VERSION] [--release-tag TAG]\n       \
 set-shas FORMULA ASSET=SHA256 [ASSET=SHA256 ...] [--version VERSION | --expected-version VERSION] [--release-tag TAG]\n       \
@@ -573,6 +574,26 @@ fn heredoc_opener(input: &str) -> Option<(Heredoc<'_>, usize)> {
     ))
 }
 
+// Whether `<<` between this prefix and tail follows a separator or an expression operator.
+fn heredoc_position(prefix: &str, tail: &[u8]) -> bool {
+    if prefix.is_empty()
+        || prefix.ends_with(|c: char| c.is_ascii_whitespace() || "(,=[{;".contains(c))
+    {
+        return true;
+    }
+    // A colon ends a label or ternary branch, except in $:, ::, and the symbol in `:<<if`.
+    if let Some(before) = prefix.strip_suffix(':') {
+        return !before.ends_with(['$', ':']) && !tail.first().is_some_and(u8::is_ascii_lowercase);
+    }
+    let operand = prefix.trim_end_matches([
+        '+', '-', '*', '/', '%', '<', '>', '&', '|', '^', '!', '~', '?',
+    ]);
+    // Punctuation can also belong to a global, an operator name, or a method suffix.
+    operand.len() < prefix.len()
+        && !operand.ends_with(['$', '.', ':'])
+        && !(prefix.ends_with(['!', '?']) && operand.ends_with(identifier_char))
+}
+
 struct PercentLiteral {
     open: u8,
     close: u8,
@@ -1031,7 +1052,7 @@ fn unmodeled_base_expression(expression: &str) -> bool {
             .any(|name| name == "BASE" || constant_write_api(name))
 }
 
-fn heredoc_declaration_in_expression(expression: &str) -> Option<&'static str> {
+fn interpolated_declaration(expression: &str) -> Option<&'static str> {
     let bytes = expression.as_bytes();
     for (i, _) in expression.char_indices() {
         let boundary = i == 0
@@ -1043,14 +1064,17 @@ fn heredoc_declaration_in_expression(expression: &str) -> Option<&'static str> {
             continue;
         }
         let rest = &expression[i..];
-        if let Some(decl) = inline_formula_declaration(rest) {
-            return Some(decl);
+        if dependency_tail(rest).is_some() {
+            return Some("platform dependency");
         }
-        if setter_call(rest, "", "version") {
-            return Some("version");
+        if let Some(name) = RELEASE_SETTERS
+            .into_iter()
+            .find(|name| setter_call(rest, "", name))
+        {
+            return Some(name);
         }
-        if setter_call(rest, "", "sha256") {
-            return Some("sha256");
+        if let Some(name) = reflective_setter(rest) {
+            return Some(name);
         }
     }
     None
@@ -1074,14 +1098,14 @@ fn unmodeled_base_in_heredoc(body: &str) -> (bool, Option<&'static str>) {
                 let expr = &tail[..end];
                 base_use |= unmodeled_base_expression(expr);
                 if decl.is_none() {
-                    decl = heredoc_declaration_in_expression(expr);
+                    decl = interpolated_declaration(expr);
                 }
             }
             // A nested or quoted expression can contain its own closing braces.
             _ => {
                 base_use |= unmodeled_base_expression(tail);
                 if decl.is_none() {
-                    decl = heredoc_declaration_in_expression(tail);
+                    decl = interpolated_declaration(tail);
                 }
                 break;
             }
@@ -1149,6 +1173,62 @@ fn setter_call(code: &str, following: &str, name: &str) -> bool {
             })
             || heredoc_opener(argument).is_some()
     })
+}
+
+// Skip blanks and line continuations, plus newlines and comments inside parentheses.
+fn skip_blank(mut code: &str, parenthesized: bool) -> &str {
+    loop {
+        code = code.trim_start_matches([' ', '\t']);
+        if let Some(rest) = code
+            .strip_prefix("\\\n")
+            .or_else(|| code.strip_prefix("\\\r\n"))
+        {
+            code = rest;
+        } else if parenthesized && code.starts_with(['\r', '\n']) {
+            code = &code[1..];
+        } else if parenthesized && code.starts_with('#') {
+            code = code.find('\n').map_or("", |end| &code[end..]);
+        } else {
+            return code;
+        }
+    }
+}
+
+// The release setter that a reflective send names literally and calls with a value.
+// An escaped name is reported as "release" because this lexer does not decode it.
+fn reflective_setter(code: &str) -> Option<&'static str> {
+    let rest = ["send", "__send__", "public_send"]
+        .into_iter()
+        .find_map(|name| code.strip_prefix(name))?;
+    let argument = skip_blank(rest, false);
+    let (argument, parenthesized) = match argument.strip_prefix('(') {
+        Some(inner) => (skip_blank(inner, true), true),
+        None => (argument, false),
+    };
+    let symbol = argument.strip_prefix(':');
+    let literal = symbol.unwrap_or(argument);
+    let (name, tail) = if literal.starts_with(['"', '\'']) {
+        let quote = literal.as_bytes()[0] as char;
+        literal[1..].split_once(quote)?
+    } else if symbol.is_some() {
+        let end = literal
+            .find(|c: char| !identifier_char(c))
+            .unwrap_or(literal.len());
+        literal.split_at(end)
+    } else if argument.starts_with('%') {
+        let (percent, consumed) = percent_opener(argument.as_bytes(), "")?;
+        argument[consumed..].split_once(percent.close as char)?
+    } else {
+        return None;
+    };
+    // A send without further arguments is a getter read.
+    if !skip_blank(tail, parenthesized).starts_with(',') {
+        return None;
+    }
+    if name.contains('\\') {
+        return Some("release");
+    }
+    RELEASE_SETTERS.into_iter().find(|setter| *setter == name)
 }
 
 // Lex the subset used by formula declarations and retain original byte offsets for edits.
@@ -1261,6 +1341,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
         let mut version_call = false;
         let mut sha_call = false;
         let mut block_parameter_start = None;
+        // End of the last character, percent, or regex literal, which is always an operand.
         let mut character_end = None;
         let first_token = line.len() - line.trim_start().len();
         let mut i = 0;
@@ -1279,7 +1360,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 let Some(end) = end.filter(|&end| body[end] == b'}') else {
                     return Err("unsupported Ruby interpolation".to_string());
                 };
-                other_base_use |= unmodeled_base_expression(&line[i + 2..i + 2 + end]);
+                let expression = &line[i + 2..i + 2 + end];
+                other_base_use |= unmodeled_base_expression(expression);
+                if inline_declaration.is_none() {
+                    inline_declaration = interpolated_declaration(expression);
+                }
                 i += end + 3;
                 continue;
             }
@@ -1296,6 +1381,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         while bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase) {
                             i += 1;
                         }
+                        character_end = Some(i + 1);
                     }
                     _ => {}
                 }
@@ -1304,6 +1390,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                     literal.depth -= 1;
                     if literal.depth == 0 {
                         percent = None;
+                        character_end = Some(i + 1);
                     }
                 } else if byte == b'\\' {
                     escaped_dependency |= dependency;
@@ -1336,6 +1423,14 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         other_base_use |= !allowed;
                     } else {
                         other_base_use |= constant_write_api(name);
+                    }
+                }
+                if matches!(byte, b's' | b'_' | b'p')
+                    && !line[..i]
+                        .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '$'))
+                {
+                    if let Some(name) = reflective_setter(&source[start + i..]) {
+                        return Err(format!("reflective {name} declarations are unsupported"));
                     }
                 }
                 if bare_parameter_start == Some(i) {
@@ -1423,6 +1518,11 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                                 continue;
                             }
                         }
+                    }
+                    // $', $" and $` are globals whose punctuation does not open a literal.
+                    b'$' if matches!(bytes.get(i + 1), Some(b'\'' | b'"' | b'`')) => {
+                        i += 2;
+                        continue;
                     }
                     b'\'' | b'"' | b'`' => quote = Some(byte),
                     b'(' => {
@@ -1561,9 +1661,7 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                         break;
                     }
                     b'<' if bytes[i..].starts_with(b"<<")
-                        && (i == 0
-                            || bytes[i - 1].is_ascii_whitespace()
-                            || b"(,=[{;".contains(&bytes[i - 1]))
+                        && heredoc_position(&line[..i], &bytes[i + 2..])
                         && character_end != Some(line[..i].trim_end().len())
                         && !operand_before_operator(line[..i].trim_end(), is_local) =>
                     {
@@ -1742,6 +1840,9 @@ fn ruby_lines(source: &str) -> Result<(Vec<CodeLine<'_>>, bool)> {
                 },
                 other_base_use,
             });
+        } else if let Some(opener) = result.last_mut() {
+            // Interpolation in the middle of a multiline literal has no line of its own.
+            opener.inline_declaration = opener.inline_declaration.or(inline_declaration);
         }
     }
     if let Some(heredoc) = heredocs.front() {

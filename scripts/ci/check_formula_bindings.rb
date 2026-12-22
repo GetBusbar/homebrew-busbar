@@ -295,6 +295,44 @@ def declarations(node, name)
   found.concat(children.flat_map { |child| declarations(child, name) })
 end
 
+# Return the release setter that a reflective send names literally and calls with a value.
+# An escaped name is reported as "release" because Ripper does not decode it.
+def reflective_setter(node)
+  return unless node.is_a?(Array)
+
+  method, args = case node[0]
+                 when :command then [node[1], node[2]]
+                 when :command_call then [node[3], node[4]]
+                 when :method_add_arg
+                   [node.dig(1, 0) == :fcall ? node.dig(1, 1) : node.dig(1, 3), node.dig(2, 1)]
+                 end
+  if method.is_a?(Array) && %w[send __send__ public_send].include?(method[1]) &&
+     args.is_a?(Array) && args[0] == :args_add_block
+    values = args[1]
+    splat = values[0] == :args_add_star
+    values = values[1] while values[0] == :args_add_star
+    literal = values[0]
+    parts = case literal&.first
+            when :symbol_literal then [literal.dig(1, 1)]
+            when :dyna_symbol, :string_literal
+              content = literal[1].drop(1)
+              content if content.all? { |part| part[0] == :@tstring_content }
+            end
+    # A send without further arguments is a getter read.
+    if parts && (splat || values.size > 1 || args[2])
+      name = parts.map { |part| part[1] }.join
+      return "release" if name.include?("\\")
+      return name if %w[url sha256 version].include?(name)
+    end
+  end
+
+  node.each do |child|
+    name = reflective_setter(child)
+    return name if name
+  end
+  nil
+end
+
 def self_reference?(node)
   node[0] == :var_ref && node.dig(1, 0) == :@kw && node.dig(1, 1) == "self"
 end
@@ -711,6 +749,8 @@ begin
     raise "expected 'class #{expected_class} < Formula' for #{File.basename(path)}"
   end
 
+  reflective = reflective_setter(tree)
+  raise "reflective #{reflective} declarations are unsupported" if reflective
   raise "mirror declarations are unsupported" unless declarations(tree, "mirror").empty?
   if release_repo && !declarations(tree, "head").empty?
     raise "head declarations are unsupported in prebuilt formulae"
