@@ -342,6 +342,10 @@ def sha256_declarations(tree)
 end
 
 def verify_version(statements, tap_formula, source, source_lines)
+  unless method_definitions(statements, "version").empty?
+    raise "competing version method definition is not allowed"
+  end
+
   versions = declarations(statements, "version")
   unless versions.all? { |node| statements.any? { |statement| statement.equal?(node) } }
     raise "nested version declaration in the formula class body"
@@ -476,7 +480,7 @@ def may_exit?(node)
              node.dig(3, 1)
            end
          end
-  %w[raise fail exit exit! abort throw].include?(name) || node.any? { |child| may_exit?(child) }
+  %w[raise fail exit exit! abort throw odie].include?(name) || node.any? { |child| may_exit?(child) }
 end
 
 def reachable_statement?(body, requirement)
@@ -815,7 +819,7 @@ begin
       raise "possible exit in formula scope" if may_exit?(node)
     end
   end
-rescue RuntimeError, SystemCallError => e
+rescue StandardError => e
   warn "FAIL: #{path}: #{e.message}"
   exit 1
 end

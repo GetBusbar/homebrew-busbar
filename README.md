@@ -52,7 +52,7 @@ Keep signature checks enabled. Restart after changing the plugin set. See the [P
 
 ## Upgrading from 1.5.5
 
-Read the [upgrade guide](https://github.com/GetBusbar/busbar/blob/main/docs/migration-1.6.md). Stop all 1.5.5 processes and back up the configuration directory and store. Once the packages are available, run the standalone tool against the actual configuration file before starting 1.6.0.
+Read the [upgrade guide](https://github.com/GetBusbar/busbar/blob/dev/docs/migration-1.6.md). Stop all 1.5.5 processes and back up the configuration directory and store. Once the packages are available, run the standalone tool against the actual configuration file before starting 1.6.0.
 
 ```sh
 brew update
@@ -68,6 +68,7 @@ The migrator edits the file in place. Keep the recovery key and `config.yaml.1.5
 For routine updates, run `brew update` and upgrade only the formulae you installed.
 
 ```sh
+brew upgrade busbar
 brew upgrade busbar-lite
 brew upgrade busbar-migrate
 brew upgrade busbar-admin
@@ -87,7 +88,13 @@ brew fetch "$formula" &&
 archive="$(brew --cache "$formula")" &&
 actual="$(shasum -a 256 "$archive" | awk '{print $1}')" &&
 [ "${#actual}" -eq 64 ] &&
-awk -v name="$asset" -v sha="$actual" '$2 == name {count++; ok = ($1 == sha)} END {exit !(count == 1 && ok)}' SHA256SUMS
+awk -v name="$asset" -v sha="$actual" '
+  $2 == name {count++; ok = ($1 == sha)}
+  END {
+    if (count == 1 && ok) { print "OK: " name; exit 0 }
+    print "MISMATCH: " name > "/dev/stderr"; exit 1
+  }
+' SHA256SUMS
 ```
 
 For GitHub release archives with a build attestation, including the currently pinned 1.5.5 release, you can also verify the archive using GitHub’s trust root.
@@ -166,17 +173,17 @@ Once no `set-shas` process is running against the checkout, remove any leftover 
 
 ## Building & Testing
 
-`set-shas` uses only the Rust standard library (minimum Rust 1.89):
+`set-shas` uses only the Rust standard library (minimum Rust 1.89) and requires `ruby` on `PATH` for checksum updates and verification:
 
 ```sh
 cargo build --manifest-path tools/ci-checks/Cargo.toml
 cargo test --manifest-path tools/ci-checks/Cargo.toml
 ```
 
-To check the formulae with Homebrew:
+To check the formulae with Homebrew (tap formulae keep an explicit `version` for `BASE` URL interpolation, so `--except version` skips Homebrew's redundant-version warning):
 
 ```sh
-brew audit --strict GetBusbar/busbar/busbar GetBusbar/busbar/busbar-admin
+brew audit --strict --except version GetBusbar/busbar/busbar GetBusbar/busbar/busbar-admin
 brew test GetBusbar/busbar/busbar
 ```
 

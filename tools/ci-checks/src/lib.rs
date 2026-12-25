@@ -28,7 +28,7 @@ set-shas FORMULA --check-version VERSION\n\n\
 Each checksum must be bound to the exact archive filename referenced by a url\n\
 declaration in the formula (either via a SHA256SUMS file or ASSET=SHA256 pairs).\n\
 Checksum-only updates and --check-shas require --expected-version for versioned formulae.\n\
-VERSION must match the current formula version, checked under the directory lock for updates.\n\
+--expected-version must match the current formula version, checked under the directory lock for updates.\n\
 --release-tag must match vVERSION and is required when any archive filename lacks VERSION.\n\
 --check-shas (alias --verify) compares the formula against supplied checksums without writing.\n\
 Positional bare SHA256 values are rejected to prevent silent architecture swaps.\n\n\
@@ -2351,9 +2351,19 @@ fn live_tap_identity(
             }
         }
     }
-    let mut parts = path.components().rev();
+    let mut parts = path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .rev();
     let file = parts.next()?.as_os_str().to_str()?;
-    let parent = parts.next()?.as_os_str().to_str()?;
+    let cwd_owned;
+    let parent = match parts.next().and_then(|c| c.as_os_str().to_str()) {
+        Some(p) => p,
+        None => {
+            cwd_owned = root.resolved_path()?;
+            cwd_owned.file_name()?.to_str()?
+        }
+    };
     if !parent.eq_ignore_ascii_case("Formula") {
         return None;
     }
@@ -7195,8 +7205,96 @@ mod tests {
 
     #[test]
     fn check_ruby_syntax_accepts_non_ascii_formula_in_c_locale() {
-        let busbar_src = include_bytes!("../../../Formula/busbar.rb");
-        check_ruby_syntax_with_env(busbar_src, &[("LC_ALL", "C"), ("LANG", "C")]).unwrap();
+        let mut busbar_src = include_str!("../../../Formula/busbar.rb").to_string();
+        busbar_src = busbar_src.replacen("class Busbar < Formula\n", "# caf\u{00e9}\nclass Busbar < Formula\n", 1);
+        check_ruby_syntax_with_env(busbar_src.as_bytes(), &[("LC_ALL", "C"), ("LANG", "C")]).unwrap();
+    }
+
+    #[test]
+    fn live_tap_identity_applies_when_invoked_from_formula_dir() {
+        let dir = Dir::new("formula-cwd");
+        let formula_dir = dir.0.join("Formula");
+        fs::create_dir(&formula_dir).unwrap();
+        let renamed = include_str!("../../../Formula/busbar.rb")
+            .replacen("class Busbar < Formula", "class RenamedBusbar < Formula", 1);
+        fs::write(formula_dir.join("busbar.rb"), renamed).unwrap();
+        let ver = formula_version(include_str!("../../../Formula/busbar.rb"))
+            .unwrap()
+            .unwrap();
+        let sums = [
+            format!("{}  busbar-aarch64-apple-darwin.tar.gz", "a".repeat(64)),
+            format!("{}  busbar-x86_64-apple-darwin.tar.gz", "b".repeat(64)),
+            format!("{}  busbar-x86_64-unknown-linux-gnu.tar.gz", "c".repeat(64)),
+            format!("{}  busbar-aarch64-unknown-linux-gnu.tar.gz", "d".repeat(64)),
+        ]
+        .join("\n");
+        fs::write(formula_dir.join("engine.sums"), sums).unwrap();
+        let err = run_in(
+            &formula_dir,
+            &args(&[
+                "busbar.rb",
+                "--check-shas",
+                "--checksums=engine.sums",
+                &format!("--expected-version={ver}"),
+                &format!("--release-tag=v{ver}"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Failure::Error(ref msg) if msg.contains("expected 'class Busbar < Formula' for live tap formula")),
+            "expected live tap class check from Formula/ cwd, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_formula_rejects_unversioned_and_mismatched_archives() {
+        let unversioned = r##"class BusbarMigrate < Formula
+  version "1.6.0"
+  BASE = "https://getbusbar.com/download/busbar-migrate/v#{version}".freeze
+  on_macos do
+    on_arm do
+      url "#{BASE}/busbar-migrate-aarch64-apple-darwin.tar.gz"
+      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+    end
+  end
+end
+"##;
+        let err = verify_formula(unversioned).unwrap_err();
+        assert!(
+            err.contains("must reference a versioned busbar-migrate archive"),
+            "expected unversioned migrate error, got: {err}"
+        );
+
+        let mismatched = r##"class BusbarMigrate < Formula
+  version "1.6.0"
+  BASE = "https://getbusbar.com/download/busbar-migrate/v#{version}".freeze
+  on_macos do
+    on_arm do
+      url "#{BASE}/busbar-migrate-#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+    end
+    on_intel do
+      url "#{BASE}/busbar-migrate-#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+    end
+  end
+  on_linux do
+    on_arm do
+      url "#{BASE}/busbar-migrate-#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "3333333333333333333333333333333333333333333333333333333333333333"
+    end
+    on_intel do
+      url "#{BASE}/busbar-migrate-#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "4444444444444444444444444444444444444444444444444444444444444444"
+    end
+  end
+end
+"##;
+        let err = verify_formula(mismatched).unwrap_err();
+        assert!(
+            err.contains("incorrect Migrate archive"),
+            "expected mismatched migrate archive error, got: {err}"
+        );
     }
 
     #[test]

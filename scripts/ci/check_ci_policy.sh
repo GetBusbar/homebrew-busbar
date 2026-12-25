@@ -169,8 +169,11 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
     }
     key = scalar(substr(s,1,n-1))
     value = properties(trim(substr(s,n+1)))
-    if (in_variables && key == "BUSBAR_POOL_SUFFIX") {
+    if (key == "BUSBAR_POOL_SUFFIX") {
         fail("retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX")
+    }
+    if (key == "variables" && value ~ /^\*/) {
+        fail("YAML aliases are not allowed on variables")
     }
     policy = !in_variables && (parent == "job" || parent == "default")
     in_variables = in_variables || key == "variables"
@@ -186,8 +189,6 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
             role = "job"
             job_timeout[job] = 0
             parent_count[job] = 0
-            delete job_disables_default[job]
-            if (value ~ /^\*/ || tagged) job_disables_default[job] = 1
         }
     } else if (parent == "job" && key == "extends") {
         parent_count[job] = 0
@@ -199,21 +200,8 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
             extends_indent = indent
         } else extends_item(value, in_flow ? -1 : indent)
         return
-    } else if (parent == "job" && key == "inherit") {
-        role = "inherit"
-        delete job_disables_default[job]
-        if (value ~ /^\*/ || value ~ /^(false|False|FALSE)$/ || tagged || key_tagged)
-            job_disables_default[job] = 1
-    } else if (parent == "inherit" && key == "default") {
-        job_disables_default[job] = value !~ /^(true|True|TRUE)$/ || tagged || key_tagged
-        if (value ~ /^\[/ && !tagged && !key_tagged) {
-            flow_list(substr(value,2), "inherit.default")
-            if (in_flow && list_flow) fail("incomplete flow inherit.default")
-        } else if (value == "" && !in_flow && !tagged && !key_tagged) {
-            inherit_list_indent = indent
-        }
     }
-    if (key == "<<" && parent ~ /^(root|default|job|inherit)$/) {
+    if (key == "<<" && parent ~ /^(root|default|job)$/) {
         fail("YAML merges are not allowed in timeout policy mappings")
     }
     if (role == "default" || role == "job") {
@@ -249,8 +237,12 @@ function mapping(s, indent, in_flow, in_variables, parent,    n,key,value,key_ta
         block_indent = indent
     } else if (substr(value,1,1) == "{") {
         if (in_flow) {
-            if (value == "{") push_flow_map(in_variables, role)
-        } else start_flow_map(substr(value,2), in_variables, role)
+            if (value == "{") push_flow("{", in_variables, role)
+        } else start_flow(substr(value,2), "{", in_variables, role)
+    } else if (substr(value,1,1) == "[") {
+        if (in_flow) {
+            if (value == "[") push_flow("[", in_variables, "other")
+        } else start_flow(substr(value,2), "[", in_variables, "other")
     } else if (!in_flow && starts_quoted_scalar(value)) {
         scalar_quote = substr(value,1,1)
     } else if (!in_flow && plain_scalar(value)) {
@@ -280,10 +272,6 @@ function reject_multiline_quote(s,    newline) {
     fail("multiline quoted scalars are not allowed in runner tags/timeout")
     return 1
 }
-function inherit_item(s) {
-    s = properties(trim(s))
-    if (!tagged && scalar(s) == "timeout") job_disables_default[job] = 0
-}
 function extends_item(s, indent,    first,name) {
     s = properties(trim(s))
     first = substr(s,1,1)
@@ -303,8 +291,7 @@ function flow_list(s, role,    n,c,item) {
         c = substr(s,n,1)
         item = trim(list_buffer substr(s,1,n-1))
         list_buffer = ""
-        if (role == "inherit.default") inherit_item(item)
-        else if (item != "" || c == ",") {
+        if (item != "" || c == ",") {
             if (role == "extends") extends_item(item, -1)
             else tag_item(item)
         }
@@ -339,14 +326,13 @@ function resolve(name,    i,base) {
         }
         resolve(base)
         if (effective_timeout[base]) effective_timeout[name] = 1
-        if (base in disables_default) disables_default[name] = disables_default[base]
     }
     if (job_timeout[name]) effective_timeout[name] = 1
-    if (name in job_disables_default) disables_default[name] = job_disables_default[name]
     resolution[name] = "done"
 }
-function push_flow_map(in_variables, parent) {
+function push_flow(kind, in_variables, parent) {
     flow_level++
+    flow_kind[flow_level] = kind
     map_variables[flow_level] = in_variables
     map_parent[flow_level] = parent
     map_entry[flow_level] = ""
@@ -354,13 +340,13 @@ function push_flow_map(in_variables, parent) {
     map_value[flow_level] = 0
     map_quoted_scalar[flow_level] = 0
 }
-function start_flow_map(s, in_variables, parent) {
-    push_flow_map(in_variables, parent)
+function start_flow(s, kind, in_variables, parent) {
+    push_flow(kind, in_variables, parent)
     flow_map(s)
 }
-# Scan nested mappings in place so a large multiline child never needs to be
-# buffered and scanned again as part of its parent entry.
-function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
+# Scan nested mappings and sequences in place so a large multiline child never
+# needs to be buffered and scanned again as part of its parent entry.
+function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size,key) {
     start = 1
     size = length(s)
     for (i = 1; i <= size; i++) {
@@ -384,6 +370,16 @@ function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
         } else if ((c == "$" && nextc == "{") || (c == "!" && nextc == "<")) {
             flow_opaque = c == "$" ? "}" : ">"
             i++
+        } else if (flow_kind[level] == "[") {
+            if (c == "[" || c == "{") {
+                push_flow(c, map_variables[level], "other")
+                start = i+1
+            } else if (c == "]") {
+                if (--flow_level == 0) return
+                start = i+1
+            } else if (c == ",") {
+                start = i+1
+            }
         } else if (c == ":" && !map_depth[level]) {
             map_value[level] = 1
         } else if (c == "{" && !map_depth[level]) {
@@ -393,6 +389,21 @@ function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
                 mapping(entry, 0, 1, map_variables[level], map_parent[level])
                 if (flow_level > level) {
                     map_entry[level] = ""
+                    map_value[level] = 0
+                    start = i+1
+                    continue
+                }
+            }
+            map_depth[level]++
+        } else if (c == "[" && !map_depth[level]) {
+            entry = trim(map_entry[level] substr(s,start,i-start+1))
+            n = separator(entry, 1)
+            key = n ? scalar(properties(substr(entry,1,n-1))) : ""
+            if (n && properties(trim(substr(entry,n+1))) == "[" && key != "tags" && key != "extends") {
+                mapping(entry, 0, 1, map_variables[level], map_parent[level])
+                if (flow_level > level) {
+                    map_entry[level] = ""
+                    map_value[level] = 0
                     start = i+1
                     continue
                 }
@@ -409,7 +420,7 @@ function flow_map(s,    i,c,previous,nextc,start,entry,level,n,size) {
         } else if (c == "[" || c == "{") map_depth[level]++
         else if (c == "]" || c == "}") map_depth[level]--
     }
-    if (!map_quoted_scalar[flow_level]) {
+    if (flow_kind[flow_level] == "{" && !map_quoted_scalar[flow_level]) {
         map_entry[flow_level] = map_entry[flow_level] substr(s,start,i-start) "\n"
         # Policy fields reject multiline quoted scalars using the first line.
         # For other fields the rest of the quoted value has no policy effect.
@@ -421,7 +432,7 @@ BEGIN {
     sq = sprintf("%c",39)
     dq = sprintf("%c",34)
     tag_indent = timeout_indent = timeout_scalar_indent = block_indent = variables_indent = -1
-    inherit_list_indent = extends_indent = extends_scalar_indent = item_indent = -1
+    extends_indent = extends_scalar_indent = item_indent = -1
     block_depth = 0
     block_role[0] = "root"
 }
@@ -477,18 +488,6 @@ BEGIN {
         }
         if (!parent_count[job]) fail("missing extends value")
         extends_indent = -1
-    }
-    if (inherit_list_indent >= 0) {
-        if (indent >= inherit_list_indent && s ~ /^-([[:space:]]|$)/) {
-            inherit_item(substr(s,2))
-            next
-        }
-        if (indent > inherit_list_indent && s ~ /^\[/) {
-            inherit_list_indent = -1
-            flow_list(substr(s,2), "inherit.default")
-            next
-        }
-        inherit_list_indent = -1
     }
     if (indent <= variables_indent) variables_indent = -1
     if (timeout_indent >= 0) {
@@ -573,12 +572,14 @@ BEGIN {
         }
     }
     if (substr(value,1,1) == "{") {
-        start_flow_map(substr(value,2), variables_indent >= 0, parent)
+        start_flow(substr(value,2), "{", variables_indent >= 0, parent)
+    } else if (substr(value,1,1) == "[") {
+        start_flow(substr(value,2), "[", variables_indent >= 0, "other")
     } else mapping(s, indent, 0, variables_indent >= 0, parent)
 }
 END {
     if (list_flow) fail("unterminated flow " list_role)
-    if (flow_level) fail("unterminated flow mapping")
+    if (flow_level) fail(flow_kind[flow_level] == "[" ? "unterminated flow sequence" : "unterminated flow mapping")
     if (scalar_quote != "") fail("unterminated quoted scalar")
     if (tag_indent >= 0 && tag_item_indent < 0) fail("missing tags list")
     if (timeout_indent >= 0) fail("missing timeout value")

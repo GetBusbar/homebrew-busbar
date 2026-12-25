@@ -55,6 +55,8 @@ def parse_sums(path, approved, label)
     hashes[file] = digest
   end
   hashes
+rescue SystemCallError => e
+  abort "cannot read #{label}: #{e.message}"
 end
 
 hashes = parse_sums(manifest, approved, "SHA256SUMS")
@@ -149,5 +151,9 @@ formulae = selected.map do |name|
   [name, source]
 end
 
-Dir.mkdir(out)
-formulae.each { |name, source| File.write(File.join(out, "#{name}.rb"), source, mode: "wx") }
+begin
+  Dir.mkdir(out)
+  formulae.each { |name, source| File.write(File.join(out, "#{name}.rb"), source, mode: "wx") }
+rescue SystemCallError => e
+  abort "cannot write rendered formulae: #{e.message}"
+end

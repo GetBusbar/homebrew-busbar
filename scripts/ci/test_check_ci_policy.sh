@@ -37,9 +37,12 @@ awk '
       sub(/^[^[]*\[/, "", list)
       sub(/\].*$/, "", list)
       n = split(list, paths, /[[:space:]]*,[[:space:]]*/)
-      for (i = 1; i <= n; i++) if (paths[i] == "scripts/ci/**/*") found = 1
+      for (i = 1; i <= n; i++) {
+        if (paths[i] == "scripts/ci/**/*") found_ci = 1
+        if (paths[i] == "scripts/render-release.rb") found_render = 1
+      }
   }
-  END { exit !found }
+  END { exit !(found_ci && found_render) }
 ' .gitlab-ci.yml
 awk '
   /^ci-pool-tags:/ { job = 1; next }
@@ -732,5 +735,38 @@ job:
     echo a
     - "b
   tags: [native]
+YAML
+reject 'retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX' <<'YAML'
+job:
+  timeout: 3h
+  parallel:
+    matrix:
+      - BUSBAR_POOL_SUFFIX: "-protected"
+YAML
+reject 'retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX' <<'YAML'
+job:
+  timeout: 3h
+  parallel: {matrix: [{BUSBAR_POOL_SUFFIX: "-protected"}]}
+YAML
+reject 'YAML aliases are not allowed on variables' <<'YAML'
+.vars: &v
+  FOO: bar
+job:
+  timeout: 3h
+  variables: *v
+YAML
+reject 'retired pool-suffix variable is not allowed: BUSBAR_POOL_SUFFIX' <<'YAML'
+job:
+  timeout: 3h
+  rules: [{if: '$CI_COMMIT_BRANCH', variables: {BUSBAR_POOL_SUFFIX: "-protected"}}]
+YAML
+reject 'unterminated flow mapping' <<'YAML'
+job: {timeout: 3h
+YAML
+reject 'unterminated quoted scalar' <<'YAML'
+job:
+  timeout: 3h
+  variables:
+    A: "unterminated
 YAML
 echo "check_ci_policy self-test OK"
