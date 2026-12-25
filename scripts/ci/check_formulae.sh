@@ -23,6 +23,13 @@ $normalized
 EOF
 }
 command -v ruby >/dev/null || { echo "FAIL: no ruby on this host; the formulae cannot be parsed" >&2; exit 1; }
+for f in Formula/*.rb; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  case "$f" in
+    Formula/busbar.rb|Formula/busbar-lite.rb|Formula/busbar-migrate.rb|Formula/busbar-admin.rb) ;;
+    *) err "$f: unexpected formula file" ;;
+  esac
+done
 engine_files=Formula/busbar.rb
 for f in Formula/busbar-lite.rb Formula/busbar-migrate.rb; do
   if [ -e "$f" ] || [ -L "$f" ]; then engine_files="$engine_files $f"; fi
@@ -79,7 +86,7 @@ EOF
   version=$(ruby "$(dirname "$0")/check_formula_bindings.rb" "$f" "$release_repo") || err "$f: tap formula bindings"
   case "$f" in
     Formula/busbar.rb) engine_version=$version ;;
-    Formula/busbar-admin.rb) ;;
+    Formula/busbar-admin.rb|Formula/busbar-migrate.rb) ;;
     *) [ "$version" = "$engine_version" ] || err "$f: version must match busbar" ;;
   esac
   bumps=$(grep_allow_no_match -Fc 'bump.yml' "$f")
@@ -142,7 +149,7 @@ targets=$(awk 'NF {
 $upgrades
 EOF
 )
-u=$(sort <<EOF
+u=$(sort -u <<EOF
 $targets
 EOF
 )

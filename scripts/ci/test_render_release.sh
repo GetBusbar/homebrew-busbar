@@ -1,5 +1,8 @@
 #!/bin/sh
 set -eu
+unset BUSBAR_SHA256SUMS BUSBAR_EXPECTED_VERSION BUSBAR_RELEASE_TAG \
+  BUSBAR_MIGRATE_SHA256SUMS BUSBAR_MIGRATE_EXPECTED_VERSION BUSBAR_MIGRATE_RELEASE_TAG \
+  BUSBAR_ADMIN_SHA256SUMS BUSBAR_ADMIN_EXPECTED_VERSION BUSBAR_ADMIN_RELEASE_TAG
 repo=$(pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/render-release.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -41,15 +44,27 @@ reject_cmd() {
   fi
 }
 
+reject_cmd_msg() {
+  expected=$1
+  out_dir=$2
+  shift 2
+  if "$@" > "$tmp/log" 2>&1 || [ -e "$out_dir" ] || ! grep -Fq "$expected" "$tmp/log"; then
+    echo "FAIL: expected '$expected' for: $*" >&2
+    cat "$tmp/log" >&2 || true
+    exit 1
+  fi
+}
+
 # Basic manifest / tag / digest fail-closed checks.
-reject_cmd "$tmp/bad-digest" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
+reject_cmd_msg "unapproved SHA256SUMS" "$tmp/bad-digest" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
   v9.8.7 "$tmp/engine.sums" bad-digest "$tmp/bad-digest"
-reject_cmd "$tmp/bad-sbom" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
-  v9.8.6 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-sbom"
-reject_cmd "$tmp/bad-rc" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
+reject_cmd_msg "missing SBOM for v9.8.6" "$tmp/bad-sbom" ruby scripts/render-release.rb \
+  v9.8.6 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-sbom" busbar
+reject_cmd_msg "expected stable vMAJOR.MINOR.PATCH" "$tmp/bad-rc" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
   v9.8.7-rc.1 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-rc"
-reject_cmd "$tmp/bad-old" ruby scripts/render-release.rb --migrate-sums "$tmp/migrate.sums" --migrate-digest "$migrate_digest" \
-  v1.5.5 "$tmp/engine.sums" "$engine_digest" "$tmp/bad-old"
+sed 's/busbar-v9\.8\.7\.cdx\.json/busbar-v1.5.5.cdx.json/' "$tmp/engine.good" > "$tmp/engine-155.sums"
+reject_cmd_msg "requires Busbar 1.6.0 or later" "$tmp/bad-old" ruby scripts/render-release.rb \
+  v1.5.5 "$tmp/engine-155.sums" "$(digest_of "$tmp/engine-155.sums")" "$tmp/bad-old" busbar
 
 cp "$tmp/engine.good" "$tmp/engine-dup.sums"
 head -1 "$tmp/engine.good" >> "$tmp/engine-dup.sums"
@@ -203,13 +218,32 @@ reject "platform-specific busbar-lite install"
 cp "$tmp/canonical/busbar-lite.rb" "$tmp/Formula/busbar-lite.rb"
 sed 's@/download/busbar/v@/download/busbar-migrate/v@' "$tmp/canonical/busbar.rb" > "$tmp/Formula/busbar.rb"
 reject "BASE must be one"
+if ruby "$repo/scripts/ci/check_formula_bindings.rb" "$tmp/Formula/busbar.rb" GetBusbar/busbar > "$tmp/log" 2>&1 ||
+    ! grep -Fq 'BASE must reference the approved release URL' "$tmp/log"; then
+  cat "$tmp/log" >&2
+  echo "FAIL: check_formula_bindings.rb must reject disallowed BASE URL" >&2
+  exit 1
+fi
 cp "$tmp/canonical/busbar.rb" "$tmp/Formula/busbar.rb"
 sed 's@busbar-migrate-#{version}-aarch64@busbar-migrate-aarch64@' "$tmp/canonical/busbar-migrate.rb" > "$tmp/Formula/busbar-migrate.rb"
 reject "incorrect platform archive set"
+cp "$tmp/canonical/busbar-migrate.rb" "$tmp/Formula/busbar-migrate.rb"
+
+# Engine-only patch (busbar + busbar-lite at 9.8.8 while standalone busbar-migrate stays at 9.8.7) must pass.
+sed 's/9.8.7/9.8.8/' "$tmp/canonical/busbar.rb" > "$tmp/Formula/busbar.rb"
+sed 's/9.8.7/9.8.8/' "$tmp/canonical/busbar-lite.rb" > "$tmp/Formula/busbar-lite.rb"
+check
+cp "$tmp/canonical/busbar.rb" "$tmp/Formula/busbar.rb"
+cp "$tmp/canonical/busbar-lite.rb" "$tmp/Formula/busbar-lite.rb"
 
 # Fail closed: check_formula_bindings.rb must reject Linux-only Lite, legacy Lite archives,
 # and engine-hosted unversioned (or versioned) Migrate formulae.
-cat > "$tmp/Formula/busbar-lite.rb" <<'EOF'
+sha_for() {
+  awk -v f="$2" '$2 == f { print $1; exit }' "$1"
+}
+lite_linux_arm_sha=$(sha_for "$tmp/engine.sums" busbar-aarch64)
+lite_linux_intel_sha=$(sha_for "$tmp/engine.sums" busbar-x86_64)
+cat > "$tmp/Formula/busbar-lite.rb" <<EOF
 class BusbarLite < Formula
   desc "Minimal LLM gateway engine for signed drop-in plugins"
   homepage "https://getbusbar.com"
@@ -223,11 +257,11 @@ class BusbarLite < Formula
   on_linux do
     on_arm do
       url "#{BASE}/busbar-aarch64"
-      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+      sha256 "$lite_linux_arm_sha"
     end
     on_intel do
       url "#{BASE}/busbar-x86_64"
-      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+      sha256 "$lite_linux_intel_sha"
     end
   end
 
@@ -236,19 +270,25 @@ class BusbarLite < Formula
   end
 
   test do
-    assert_match(/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-lite --version"))
+    assert_match(/\\Abusbar #{Regexp.escape(version.to_s)}(?=\\s|\\z)/, shell_output("#{bin}/busbar-lite --version"))
   end
 end
 EOF
 reject "depends_on linux does not match enclosing platform target"
 if [ -n "${SET_SHAS_BIN:-}" ]; then
-  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
-    echo "FAIL: set-shas accepted Linux-only busbar-lite.rb" >&2
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1 ||
+      ! grep -Fq 'platform requirement excludes active target' "$tmp/log"; then
+    cat "$tmp/log" >&2
+    echo "FAIL: set-shas must reject Linux-only busbar-lite.rb structurally" >&2
     exit 1
   fi
 fi
 
-cat > "$tmp/Formula/busbar-lite.rb" <<'EOF'
+leg_mac_arm_sha=$(sha_for "$tmp/engine-legacy-lite-only.sums" busbar-lite-aarch64-apple-darwin.tar.gz)
+leg_mac_intel_sha=$(sha_for "$tmp/engine-legacy-lite-only.sums" busbar-lite-x86_64-apple-darwin.tar.gz)
+leg_lin_arm_sha=$(sha_for "$tmp/engine-legacy-lite-only.sums" busbar-lite-aarch64-unknown-linux-gnu.tar.gz)
+leg_lin_intel_sha=$(sha_for "$tmp/engine-legacy-lite-only.sums" busbar-lite-x86_64-unknown-linux-gnu.tar.gz)
+cat > "$tmp/Formula/busbar-lite.rb" <<EOF
 class BusbarLite < Formula
   desc "Minimal LLM gateway engine for signed drop-in plugins"
   homepage "https://getbusbar.com"
@@ -260,22 +300,22 @@ class BusbarLite < Formula
   on_macos do
     on_arm do
       url "#{BASE}/busbar-lite-aarch64-apple-darwin.tar.gz"
-      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+      sha256 "$leg_mac_arm_sha"
     end
     on_intel do
       url "#{BASE}/busbar-lite-x86_64-apple-darwin.tar.gz"
-      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+      sha256 "$leg_mac_intel_sha"
     end
   end
 
   on_linux do
     on_arm do
       url "#{BASE}/busbar-lite-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "3333333333333333333333333333333333333333333333333333333333333333"
+      sha256 "$leg_lin_arm_sha"
     end
     on_intel do
       url "#{BASE}/busbar-lite-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "4444444444444444444444444444444444444444444444444444444444444444"
+      sha256 "$leg_lin_intel_sha"
     end
   end
 
@@ -284,20 +324,26 @@ class BusbarLite < Formula
   end
 
   test do
-    assert_match(/\Abusbar #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-lite --version"))
+    assert_match(/\\Abusbar #{Regexp.escape(version.to_s)}(?=\\s|\\z)/, shell_output("#{bin}/busbar-lite --version"))
   end
 end
 EOF
 reject "expected platform-specific busbar-lite install"
 if [ -n "${SET_SHAS_BIN:-}" ]; then
-  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine-legacy-lite-only.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
-    echo "FAIL: set-shas accepted legacy tarball busbar-lite.rb" >&2
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-lite.rb --check-shas --checksums=engine-legacy-lite-only.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1 ||
+      ! grep -Fq 'incorrect Lite binary' "$tmp/log"; then
+    cat "$tmp/log" >&2
+    echo "FAIL: set-shas must reject legacy tarball busbar-lite.rb structurally" >&2
     exit 1
   fi
 fi
 cp "$tmp/canonical/busbar-lite.rb" "$tmp/Formula/busbar-lite.rb"
 
-cat > "$tmp/Formula/busbar-migrate.rb" <<'EOF'
+mig_mac_arm_sha=$(sha_for "$tmp/engine-with-legacy-mig.sums" busbar-migrate-aarch64-apple-darwin.tar.gz)
+mig_mac_intel_sha=$(sha_for "$tmp/engine-with-legacy-mig.sums" busbar-migrate-x86_64-apple-darwin.tar.gz)
+mig_lin_arm_sha=$(sha_for "$tmp/engine-with-legacy-mig.sums" busbar-migrate-aarch64-unknown-linux-gnu.tar.gz)
+mig_lin_intel_sha=$(sha_for "$tmp/engine-with-legacy-mig.sums" busbar-migrate-x86_64-unknown-linux-gnu.tar.gz)
+cat > "$tmp/Formula/busbar-migrate.rb" <<EOF
 class BusbarMigrate < Formula
   desc "Standalone Busbar 1.5.5 to 1.6.0 configuration migration tool"
   homepage "https://getbusbar.com"
@@ -309,22 +355,22 @@ class BusbarMigrate < Formula
   on_macos do
     on_arm do
       url "#{BASE}/busbar-migrate-aarch64-apple-darwin.tar.gz"
-      sha256 "1111111111111111111111111111111111111111111111111111111111111111"
+      sha256 "$mig_mac_arm_sha"
     end
     on_intel do
       url "#{BASE}/busbar-migrate-x86_64-apple-darwin.tar.gz"
-      sha256 "2222222222222222222222222222222222222222222222222222222222222222"
+      sha256 "$mig_mac_intel_sha"
     end
   end
 
   on_linux do
     on_arm do
       url "#{BASE}/busbar-migrate-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "3333333333333333333333333333333333333333333333333333333333333333"
+      sha256 "$mig_lin_arm_sha"
     end
     on_intel do
       url "#{BASE}/busbar-migrate-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "4444444444444444444444444444444444444444444444444444444444444444"
+      sha256 "$mig_lin_intel_sha"
     end
   end
 
@@ -333,7 +379,7 @@ class BusbarMigrate < Formula
   end
 
   test do
-    assert_match(/\Abusbar-migrate #{Regexp.escape(version.to_s)}(?=\s|\z)/, shell_output("#{bin}/busbar-migrate --version"))
+    assert_match(/\\Abusbar-migrate #{Regexp.escape(version.to_s)}(?=\\s|\\z)/, shell_output("#{bin}/busbar-migrate --version"))
   end
 end
 EOF
@@ -343,8 +389,10 @@ if ruby "$repo/scripts/ci/check_formula_bindings.rb" "$tmp/Formula/busbar-migrat
   exit 1
 fi
 if [ -n "${SET_SHAS_BIN:-}" ]; then
-  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-migrate.rb --check-shas --checksums=engine-with-legacy-mig.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1; then
-    echo "FAIL: set-shas accepted engine-hosted unversioned busbar-migrate.rb" >&2
+  if (cd "$tmp" && "$SET_SHAS_BIN" Formula/busbar-migrate.rb --check-shas --checksums=engine-with-legacy-mig.sums --expected-version=9.8.7 --release-tag=v9.8.7) > "$tmp/log" 2>&1 ||
+      ! grep -Fq 'BASE must reference the approved GitHub release repository' "$tmp/log"; then
+    cat "$tmp/log" >&2
+    echo "FAIL: set-shas must reject engine-hosted unversioned busbar-migrate.rb structurally" >&2
     exit 1
   fi
 fi

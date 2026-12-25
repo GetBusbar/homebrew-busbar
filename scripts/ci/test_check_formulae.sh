@@ -1,5 +1,8 @@
 #!/bin/sh
 set -eu
+unset BUSBAR_SHA256SUMS BUSBAR_EXPECTED_VERSION BUSBAR_RELEASE_TAG \
+  BUSBAR_MIGRATE_SHA256SUMS BUSBAR_MIGRATE_EXPECTED_VERSION BUSBAR_MIGRATE_RELEASE_TAG \
+  BUSBAR_ADMIN_SHA256SUMS BUSBAR_ADMIN_EXPECTED_VERSION BUSBAR_ADMIN_RELEASE_TAG
 repo=$(pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-formulae.XXXXXX")
 trap 'rm -rf "$tmp"' 0
@@ -682,8 +685,31 @@ if (cd "$tmp" && PATH="$tmp/bin:$PATH" sh "$repo/scripts/ci/check_formulae.sh") 
   exit 1
 fi
 
-# Both check_formulae.sh and check_formula_bindings.rb must pass on UTF-8 formulae under LC_ALL=C.
+# Both check_formulae.sh and check_formula_bindings.rb must pass on UTF-8 formulae with non-ASCII bytes under LC_ALL=C.
+printf '# caf\303\251\n' | cat - Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 (cd "$tmp" && env LC_ALL=C LANG=C sh "$repo/scripts/ci/check_formulae.sh") > "$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+# Unexpected files under Formula/*.rb must be rejected.
+printf 'class BusbarLite < Formula\n  url "http://evil.example/a.tar.gz"\n  sha256 "0"\nend\n' > "$tmp/Formula/busbar_lite.rb"
+reject 'Formula/busbar_lite.rb: unexpected formula file'
+rm -f "$tmp/Formula/busbar_lite.rb"
+
+# Homebrew odie before bin.install must be rejected as a possible exit.
+awk '
+  /bin\.install "busbar"/ { print "    odie \"boom\"" }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'possible exit before bin.install'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
+
+# Redefining self.version before BASE must be rejected.
+awk '
+  /^  BASE =/ { print "  def self.version; \"1.5.4\"; end" }
+  { print }
+' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
+reject 'competing version method definition is not allowed'
+cp Formula/busbar.rb "$tmp/Formula/busbar.rb"
 
 sed 's@#{BASE}/busbar-aarch64-apple-darwin.tar.gz@https://github.com/evil/busbar/releases/download/v#{version}/busbar-aarch64-apple-darwin.tar.gz@' Formula/busbar.rb > "$tmp/Formula/busbar.rb"
 ! cmp -s Formula/busbar.rb "$tmp/Formula/busbar.rb" || { echo "FAIL: direct evil-url fixture did not modify Formula/busbar.rb" >&2; exit 1; }

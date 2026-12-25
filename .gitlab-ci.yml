@@ -32,14 +32,14 @@ formula-checks:
     - sh scripts/ci/test_render_release.sh
 
 # Unit tests of tools/ci-checks (set-shas: validates release versions and updates formula checksums; std-only Rust).
-# Merge requests run ci-checks when tap formulae, the crate, CI scripts, or .gitlab-ci.yml change.
+# Merge requests run ci-checks when tap formulae, the crate, CI/release scripts, or .gitlab-ci.yml change.
 # Branch pipelines always run ci-checks.
 ci-checks:
   extends: .native-check
   tags: ["native"]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes: [Formula/*.rb, tools/ci-checks/**/*, scripts/ci/**/*, .gitlab-ci.yml]
+      changes: [Formula/*.rb, tools/ci-checks/**/*, scripts/ci/**/*, scripts/render-release.rb, .gitlab-ci.yml]
     - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
   variables:
     RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
@@ -52,7 +52,7 @@ ci-checks-linux:
   tags: ["linux"]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes: [Formula/*.rb, tools/ci-checks/**/*, scripts/ci/**/*, .gitlab-ci.yml]
+      changes: [Formula/*.rb, tools/ci-checks/**/*, scripts/ci/**/*, scripts/render-release.rb, .gitlab-ci.yml]
     - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
   variables:
     RUSTUP_TOOLCHAIN: 1.98.0

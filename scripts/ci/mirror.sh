@@ -15,7 +15,9 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/busbar-mirror-XXXXXX")
 chmod 700 "$work"
 hdr="$work/job-token.h"
 cleanup() { rm -rf "$work"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM
 
 (umask 077; printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN" > "$hdr")
 bin="busbar-release-$target"

@@ -396,6 +396,16 @@ impl Root {
         ))
     }
 
+    pub(crate) fn resolved_path(&self) -> Option<PathBuf> {
+        if self.path == Path::new(".") {
+            fs::canonicalize(&self.path)
+                .ok()
+                .or_else(|| std::env::current_dir().ok())
+        } else {
+            Some(self.path.clone())
+        }
+    }
+
     pub(crate) fn confine(&self, path: &Path) -> Result<Confined> {
         self.confine_with_parent_flags(path, ANCESTOR_OPEN)
     }
